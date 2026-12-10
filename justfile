@@ -66,6 +66,18 @@ lint-features:
     cargo clippy --all-targets --features zip,minio,s3,gdrive -- -D warnings
     cargo clippy --all-targets --features process,zip,minio,s3,gdrive -- -D warnings
 
+# Build the documentation for no feature, each feature alone and every feature, with
+# warnings as errors: a link to an item that only some features have fails here.
+lint-docs:
+    @echo "Building the documentation for each feature..."
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --no-default-features
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --features process
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --features zip
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --features minio
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --features s3
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --features gdrive
+    RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
+
 # Run tests across every feature combination that ships
 test-features:
     @echo "Testing each feature combination..."
@@ -236,5 +248,5 @@ docs:
     cargo doc --all-features --no-deps
 
 # Full pipeline (standardized `all` entry point across tixena repos).
-all: fmt-check lint lint-features test-features build
+all: fmt-check lint lint-features lint-docs test-features build
     @echo "All checks completed successfully!"

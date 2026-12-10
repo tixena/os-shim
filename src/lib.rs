@@ -330,7 +330,7 @@
 //!
 //! ## Zip a tree and load it back
 //!
-//! Available with the `zip` feature. [`System::to_zip_vec`] archives any
+//! Available with the `zip` feature. `System::to_zip_vec` archives any
 //! folder a system can read, and awaits. `MemorySystem::from_zip_reader` builds
 //! a system from archive bytes, which makes a ready-made fixture for code that
 //! reads archives.

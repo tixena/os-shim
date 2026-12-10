@@ -40,7 +40,7 @@
 //!   person's refresh token. No `ensure`: the folder must exist.
 //! - [`MemoryBucket`]: the same interface over files and folders in memory. No
 //!   server, no network. Clones share the same files.
-//! - [`BlockingBucket`]: wraps any `Bucket` for code that is not async. It owns
+//! - `BlockingBucket`: wraps any `Bucket` for code that is not async. It owns
 //!   a tokio runtime.
 //!
 //! # When to use it
@@ -126,7 +126,7 @@
 //!   lookup.
 //! - Revision tokens differ between implementations. A token from
 //!   [`MemoryBucket`] means nothing to a real store, and the reverse.
-//! - [`BlockingBucket`] panics when called from inside a tokio runtime.
+//! - `BlockingBucket` panics when called from inside a tokio runtime.
 
 #[macro_use]
 mod interface;

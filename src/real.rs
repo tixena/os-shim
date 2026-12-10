@@ -70,7 +70,7 @@ use tempfile::Builder;
 /// - [`create_temp_dir`](System::create_temp_dir) makes a real directory on the
 ///   machine's disk, whatever the bucket is; every path under it goes to the
 ///   disk while the handle lives.
-/// - [`is_pid_alive`](System::is_pid_alive) (feature `process`) works on Unix
+/// - `is_pid_alive` (feature `process`) works on Unix
 ///   only.
 ///
 /// # Example
