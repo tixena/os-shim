@@ -15,15 +15,22 @@ use core::future::ready;
 use core::iter;
 use core::slice;
 use core::str::from_utf8;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
+use futures_util::{AsyncReadExt as _, AsyncWriteExt as _};
 use reqwest::Url;
 use serde_json::{Value, json};
-use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::io::{self, BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::Mutex;
 use std::thread;
 use std::time::UNIX_EPOCH;
+use tracing::{
+    Event, Level, Metadata, Subscriber,
+    span::{Attributes, Id, Record},
+    subscriber::with_default,
+};
 
 /// The id of the root folder every test uses.
 const ROOT: &str = "root-1";
@@ -35,6 +42,9 @@ const TOKEN: &str = "tok-1";
 const LIST_FIELDS: &str =
     "nextPageToken,files(id,name,mimeType,size,createdTime,modifiedTime,headRevisionId)";
 
+/// 8 MiB, the size of a piece.
+const PIECE: usize = 8 * 1024 * 1024;
+
 /// The fields every upload asks for.
 const UPLOAD_FIELDS: &str = "id,name,mimeType,size,createdTime,modifiedTime,headRevisionId";
 
@@ -45,6 +55,8 @@ struct Seen {
     authorization: Option<String>,
     /// The body.
     body: Vec<u8>,
+    /// The `Content-Range` header.
+    content_range: Option<String>,
     /// The `Content-Type` header.
     content_type: Option<String>,
     /// The method.
@@ -83,6 +95,36 @@ impl Seen {
         format!("{} {}", self.method, self.path)
     }
 }
+
+/// A subscriber that counts the events logged at error level.
+struct CountsErrors(Arc<AtomicUsize>);
+
+impl Subscriber for CountsErrors {
+    fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
+        true
+    }
+
+    fn enter(&self, _span: &Id) {}
+
+    fn event(&self, event: &Event<'_>) {
+        if *event.metadata().level() == Level::ERROR {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn exit(&self, _span: &Id) {}
+
+    fn new_span(&self, _span: &Attributes<'_>) -> Id {
+        Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &Id, _values: &Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+}
+
+/// A boxed writer, as `write_stream` gives it.
+type Writer<'bucket> = Box<dyn futures_io::AsyncWrite + Send + Unpin + 'bucket>;
 
 /// A bucket, and what its server received.
 struct Fixture {
@@ -152,6 +194,7 @@ fn read_request(reader: &mut BufReader<TcpStream>) -> Option<Seen> {
     let target = parts.next()?.to_owned();
     let mut length = 0_u64;
     let mut authorization = None;
+    let mut content_range = None;
     let mut content_type = None;
     let mut range = None;
     loop {
@@ -163,6 +206,7 @@ fn read_request(reader: &mut BufReader<TcpStream>) -> Option<Seen> {
         let text = value.trim().to_owned();
         match name.to_ascii_lowercase().as_str() {
             "authorization" => authorization = Some(text),
+            "content-range" => content_range = Some(text),
             "content-length" => length = text.parse().unwrap(),
             "content-type" => content_type = Some(text),
             "range" => range = Some(text),
@@ -175,6 +219,7 @@ fn read_request(reader: &mut BufReader<TcpStream>) -> Option<Seen> {
     Some(Seen {
         authorization,
         body,
+        content_range,
         content_type,
         method,
         path: url.path().to_owned(),
@@ -2427,4 +2472,595 @@ async fn append_still_reads_then_writes_the_file_whole() {
         targets.contains(&"PATCH /upload/drive/v3/files/f-id".to_owned()),
         "{targets:?}"
     );
+}
+
+/// `length` bytes that differ from place to place.
+fn pattern(length: usize) -> Vec<u8> {
+    (0..=250_u8).cycle().take(length).collect()
+}
+
+/// The answer of a session that holds a piece and wants more, with the `Range` header `range`.
+fn more(range: Option<&str>) -> Vec<u8> {
+    let headers: Vec<(&str, &str)> = range.map(|held| ("Range", held)).into_iter().collect();
+    reply("308 Permanent Redirect", &headers, b"")
+}
+
+/// The answer that opens a session at `location`.
+fn opened(location: &str) -> Vec<u8> {
+    reply("200 OK", &[("Location", location)], b"")
+}
+
+/// A server standing for the upload session, and the session's address.
+fn session_server(answers: Vec<Vec<u8>>) -> (String, Arc<Mutex<Vec<Seen>>>) {
+    let (address, log) = serve(answers);
+    (format!("{address}/session/abc"), log)
+}
+
+/// The requests of `log`.
+fn recorded(log: &Mutex<Vec<Seen>>) -> Vec<Seen> {
+    log.lock().unwrap().clone()
+}
+
+/// The `Content-Range` of each request of `log`.
+fn ranges(log: &Mutex<Vec<Seen>>) -> Vec<String> {
+    recorded(log)
+        .iter()
+        .map(|seen| seen.content_range.clone().unwrap())
+        .collect()
+}
+
+/// The file the pieces of `log` assemble, each placed by its `Content-Range`.
+fn assembled(log: &Mutex<Vec<Seen>>) -> Vec<u8> {
+    let mut file = Vec::new();
+    for seen in recorded(log) {
+        let range = seen.content_range.unwrap();
+        let first: usize = range
+            .strip_prefix("bytes ")
+            .unwrap()
+            .split('-')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let end = first.saturating_add(seen.body.len());
+        if file.len() < end {
+            file.resize(end, 0);
+        }
+        file.splice(first..end, seen.body);
+    }
+    file
+}
+
+/// The kind of the storage error inside `error`.
+fn kind_of(error: &io::Error) -> ErrorKind {
+    error
+        .get_ref()
+        .unwrap()
+        .downcast_ref::<StorageError>()
+        .unwrap()
+        .kind()
+}
+
+/// A writer to `path` over `fixture`.
+async fn writer_at<'bucket>(
+    fixture: &'bucket Fixture,
+    path: &str,
+    condition: Condition,
+) -> Writer<'bucket> {
+    fixture
+        .bucket
+        .write_stream(Path::new(path), condition)
+        .await
+        .unwrap()
+}
+
+/// How many requests of `fixture` are listings.
+fn listings(fixture: &Fixture) -> usize {
+    fixture
+        .targets()
+        .iter()
+        .filter(|target| *target == "GET /drive/v3/files")
+        .count()
+}
+
+/// The answers of the API for a new file at the root: the token, the listing of the name, the
+/// session's opening, and `more` for the listing before the last request.
+fn api_for_new(location: &str, more_answers: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let mut answers = vec![token_answer(), listing(&[]), opened(location)];
+    answers.extend(more_answers);
+    answers
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn read_stream_sends_the_walk_and_one_download_with_no_range() {
+    let fixture = start(vec![
+        listing(&[file("id-1", "a.bin", 300_000, "rev-1")]),
+        reply("200 OK", &[], &pattern(300_000)),
+    ]);
+    let mut reader = fixture
+        .bucket
+        .read_stream(Path::new("/a.bin"))
+        .await
+        .unwrap();
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut buffer = vec![0_u8; 64 * 1024];
+    loop {
+        let read = reader.read(&mut buffer).await.unwrap();
+        if read == 0 {
+            break;
+        }
+        bytes.extend(buffer.iter().take(read));
+    }
+    assert_eq!(bytes, pattern(300_000));
+    assert_eq!(
+        fixture.targets(),
+        [
+            "POST /token",
+            "GET /drive/v3/files",
+            "GET /drive/v3/files/id-1"
+        ]
+    );
+    let seen = fixture.requests();
+    let download = nth(&seen, 2);
+    assert_eq!(download.param("alt"), Some("media"));
+    assert_eq!(download.range, None);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn read_stream_of_an_empty_file_gives_zero_at_once() {
+    let fixture = start(vec![
+        listing(&[file("id-1", "a.bin", 0, "rev-1")]),
+        reply("200 OK", &[], b""),
+    ]);
+    let mut reader = fixture
+        .bucket
+        .read_stream(Path::new("/a.bin"))
+        .await
+        .unwrap();
+    let mut buffer = [0_u8; 16];
+    assert_eq!(reader.read(&mut buffer).await.unwrap(), 0);
+    assert_eq!(reader.read(&mut buffer).await.unwrap(), 0);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn read_stream_answers_the_wrong_kinds_with_no_download() {
+    let cases: Vec<(&str, Vec<Vec<u8>>, ErrorKind)> = vec![
+        (
+            "/d",
+            vec![listing(&[folder("id-1", "d")])],
+            ErrorKind::IsADirectory,
+        ),
+        ("/", vec![], ErrorKind::IsADirectory),
+        (
+            "/f/x",
+            vec![listing(&[file("id-1", "f", 1, "rev-1")])],
+            ErrorKind::NotADirectory,
+        ),
+        ("/nothing", vec![listing(&[])], ErrorKind::NotFound),
+    ];
+    for (path, answers, kind) in cases {
+        let fixture = start(answers);
+        let error = failed(fixture.bucket.read_stream(Path::new(path)).await);
+        assert_eq!(error.kind(), kind, "{path}");
+        assert_eq!(downloads(&fixture), 0, "{path}");
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_download_answered_503_then_200_is_sent_twice() {
+    let fixture = start_attempts(
+        2,
+        vec![
+            listing(&[file("id-1", "a.bin", 3, "rev-1")]),
+            failure("503 Service Unavailable", "{}"),
+            reply("200 OK", &[], b"abc"),
+        ],
+    );
+    let mut reader = fixture
+        .bucket
+        .read_stream(Path::new("/a.bin"))
+        .await
+        .unwrap();
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes).await.unwrap();
+    assert_eq!(bytes, b"abc");
+    assert_eq!(downloads(&fixture), 2);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn creating_a_writer_sends_nothing_and_a_relative_path_is_invalid_input() {
+    let fixture = start(vec![]);
+    let writer = writer_at(&fixture, "/a.bin", Condition::Absent).await;
+    drop(writer);
+    assert_eq!(fixture.targets().len(), 0);
+    let error = failed(
+        fixture
+            .bucket
+            .write_stream(Path::new("a.bin"), Condition::None)
+            .await,
+    );
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_small_stream_is_stored_by_the_requests_of_put() {
+    let fixture = start(vec![listing(&[]), ok(&file("id-2", "a.bin", 3, "rev-1"))]);
+    let mut writer = writer_at(&fixture, "/a.bin", Condition::Absent).await;
+    writer.write_all(b"abc").await.unwrap();
+    writer.close().await.unwrap();
+    assert_eq!(
+        fixture.targets(),
+        [
+            "POST /token",
+            "GET /drive/v3/files",
+            "POST /upload/drive/v3/files"
+        ]
+    );
+    let seen = fixture.requests();
+    assert_eq!(nth(&seen, 2).param("uploadType"), Some("multipart"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_stream_of_exactly_one_piece_is_stored_by_put_at_close() {
+    let (location, log) = session_server(vec![ok(&file("id-2", "a.bin", 1, "rev-1"))]);
+    let fixture = start_with(refresh_credential(), api_for_new(&location, vec![]));
+    let mut writer = writer_at(&fixture, "/a.bin", Condition::Absent).await;
+    writer.write_all(&pattern(PIECE)).await.unwrap();
+    assert!(fixture.targets().len() <= 1);
+    assert!(recorded(&log).is_empty());
+    writer.close().await.unwrap();
+    assert_eq!(listings(&fixture), 1);
+    let sent = recorded(&log);
+    assert_eq!(sent.len(), 1);
+    let only = nth(&sent, 0);
+    assert_eq!(only.content_range, None);
+    assert_eq!(only.body.len(), PIECE);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_stream_of_twenty_mebibytes_opens_a_session_and_sends_two_pieces_and_the_last() {
+    let data = pattern(20 * 1024 * 1024);
+    let (location, log) = session_server(vec![
+        more(Some("bytes=0-8388607")),
+        more(Some("bytes=0-16777215")),
+        ok(&file("id-2", "a.bin", 20_971_520, "rev-1")),
+    ]);
+    let fixture = start_with(
+        refresh_credential(),
+        api_for_new(&location, vec![listing(&[])]),
+    );
+    let mut writer = writer_at(&fixture, "/a.bin", Condition::Absent).await;
+    for chunk in data.chunks(3 * 1024 * 1024) {
+        writer.write_all(chunk).await.unwrap();
+    }
+    writer.close().await.unwrap();
+    assert_eq!(
+        fixture.targets(),
+        [
+            "POST /token",
+            "GET /drive/v3/files",
+            "POST /upload/drive/v3/files",
+            "GET /drive/v3/files"
+        ]
+    );
+    let seen = fixture.requests();
+    let open = nth(&seen, 2);
+    assert_eq!(open.param("uploadType"), Some("resumable"));
+    assert_eq!(
+        String::from_utf8(open.body.clone()).unwrap(),
+        "{\"name\":\"a.bin\",\"parents\":[\"root-1\"]}"
+    );
+    assert_listing(nth(&seen, 3), &by_name(ROOT, "a.bin"));
+    assert_eq!(
+        ranges(&log),
+        [
+            "bytes 0-8388607/*",
+            "bytes 8388608-16777215/*",
+            "bytes 16777216-20971519/20971520"
+        ]
+    );
+    let sent = recorded(&log);
+    assert!(sent.iter().all(|item| item.authorization.is_none()));
+    assert!(sent.iter().all(|item| item.method == "PUT"));
+    assert!(sent.iter().all(|item| item.body.len() <= PIECE));
+    assert_eq!(assembled(&log), data);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn sixteen_mebibytes_send_one_piece_and_the_rest_at_close() {
+    let data = pattern(2 * PIECE);
+    let (location, log) = session_server(vec![
+        more(Some("bytes=0-8388607")),
+        ok(&file("id-2", "a.bin", 1, "rev-1")),
+    ]);
+    let fixture = start_with(refresh_credential(), api_for_new(&location, vec![]));
+    let mut writer = writer_at(&fixture, "/a.bin", Condition::None).await;
+    writer.write_all(&data).await.unwrap();
+    assert_eq!(ranges(&log), ["bytes 0-8388607/*"]);
+    writer.close().await.unwrap();
+    assert_eq!(
+        ranges(&log),
+        ["bytes 0-8388607/*", "bytes 8388608-16777215/16777216"]
+    );
+    assert_eq!(assembled(&log), data);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_write_of_no_bytes_after_whole_pieces_makes_the_last_request_empty() {
+    let data = pattern(2 * PIECE);
+    let (location, log) = session_server(vec![
+        more(Some("bytes=0-8388607")),
+        more(Some("bytes=0-16777215")),
+        ok(&file("id-2", "a.bin", 1, "rev-1")),
+    ]);
+    let fixture = start_with(refresh_credential(), api_for_new(&location, vec![]));
+    let mut writer = writer_at(&fixture, "/a.bin", Condition::None).await;
+    writer.write_all(&data).await.unwrap();
+    assert_eq!(writer.write(&[]).await.unwrap(), 0);
+    writer.close().await.unwrap();
+    assert_eq!(
+        ranges(&log),
+        [
+            "bytes 0-8388607/*",
+            "bytes 8388608-16777215/*",
+            "bytes */16777216"
+        ]
+    );
+    assert_eq!(recorded(&log).last().unwrap().body.len(), 0);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_large_stream_over_a_file_under_matches_patches_the_session() {
+    let (location, _log) = session_server(vec![
+        more(Some("bytes=0-8388607")),
+        ok(&file("id-7", "a.bin", 1, "rev-2")),
+    ]);
+    let fixture = start_with(
+        refresh_credential(),
+        vec![
+            token_answer(),
+            listing(&[file("id-7", "a.bin", 3, "rev-1")]),
+            opened(&location),
+            listing(&[file("id-7", "a.bin", 3, "rev-1")]),
+        ],
+    );
+    let mut writer = writer_at(
+        &fixture,
+        "/a.bin",
+        Condition::Matches(RevisionToken::new("rev-1".to_owned())),
+    )
+    .await;
+    writer.write_all(&pattern(PIECE + 1)).await.unwrap();
+    writer.close().await.unwrap();
+    let seen = fixture.requests();
+    let open = nth(&seen, 2);
+    assert_eq!(open.target(), "PATCH /upload/drive/v3/files/id-7");
+    assert_eq!(open.param("uploadType"), Some("resumable"));
+    assert_eq!(open.body, b"");
+    assert_eq!(listings(&fixture), 2);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_piece_stored_in_part_is_followed_by_the_bytes_after_it() {
+    let data = pattern(PIECE + 1);
+    let (location, log) = session_server(vec![
+        more(Some("bytes=0-4194303")),
+        ok(&file("id-2", "a.bin", 1, "rev-1")),
+    ]);
+    let fixture = start_with(refresh_credential(), api_for_new(&location, vec![]));
+    let mut writer = writer_at(&fixture, "/a.bin", Condition::None).await;
+    writer.write_all(&data).await.unwrap();
+    writer.close().await.unwrap();
+    assert_eq!(
+        ranges(&log),
+        ["bytes 0-8388607/*", "bytes 4194304-8388608/8388609"]
+    );
+    assert_eq!(assembled(&log), data);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_piece_answered_with_no_range_stored_nothing_and_is_an_error() {
+    let (location, _log) = session_server(vec![more(None)]);
+    let fixture = start_with(refresh_credential(), api_for_new(&location, vec![]));
+    let mut writer = writer_at(&fixture, "/a.bin", Condition::None).await;
+    let error = writer.write_all(&pattern(PIECE + 1)).await.unwrap_err();
+    assert_eq!(kind_of(&error), ErrorKind::Other);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn under_none_a_large_stream_sends_no_listing_after_the_open() {
+    let (location, log) = session_server(vec![
+        more(Some("bytes=0-8388607")),
+        ok(&file("id-2", "a.bin", 1, "rev-1")),
+    ]);
+    let fixture = start_with(refresh_credential(), api_for_new(&location, vec![]));
+    let mut writer = writer_at(&fixture, "/a.bin", Condition::None).await;
+    writer.write_all(&pattern(PIECE + 1)).await.unwrap();
+    writer.close().await.unwrap();
+    assert_eq!(listings(&fixture), 1);
+    assert_eq!(recorded(&log).len(), 2);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn under_absent_a_name_taken_at_the_open_fails_with_no_session() {
+    let fixture = start(vec![listing(&[file("id-2", "a.bin", 1, "rev-1")])]);
+    let mut writer = writer_at(&fixture, "/a.bin", Condition::Absent).await;
+    let error = writer.write_all(&pattern(PIECE + 1)).await.unwrap_err();
+    assert_eq!(kind_of(&error), ErrorKind::AlreadyExists);
+    assert!(
+        !fixture
+            .targets()
+            .contains(&"POST /upload/drive/v3/files".to_owned())
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn under_absent_a_name_taken_before_the_last_request_fails_close() {
+    let (location, log) = session_server(vec![more(Some("bytes=0-8388607"))]);
+    let fixture = start_with(
+        refresh_credential(),
+        api_for_new(
+            &location,
+            vec![listing(&[file("id-2", "a.bin", 1, "rev-1")])],
+        ),
+    );
+    let mut writer = writer_at(&fixture, "/a.bin", Condition::Absent).await;
+    writer.write_all(&pattern(PIECE + 1)).await.unwrap();
+    let error = writer.close().await.unwrap_err();
+    assert_eq!(kind_of(&error), ErrorKind::AlreadyExists);
+    assert_eq!(recorded(&log).len(), 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn under_matches_a_stale_token_fails_at_the_open() {
+    let stale = Condition::Matches(RevisionToken::new("rev-1".to_owned()));
+    let fixture = start(vec![listing(&[file("id-2", "a.bin", 1, "rev-2")])]);
+    let mut writer = writer_at(&fixture, "/a.bin", stale.clone()).await;
+    let error = writer.write_all(&pattern(PIECE + 1)).await.unwrap_err();
+    assert_eq!(kind_of(&error), ErrorKind::PreconditionFailed);
+    assert!(
+        !fixture
+            .targets()
+            .contains(&"PATCH /upload/drive/v3/files/id-2".to_owned())
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn under_matches_a_token_stale_before_the_last_request_fails_close() {
+    let stale = Condition::Matches(RevisionToken::new("rev-1".to_owned()));
+    let (location, log) = session_server(vec![more(Some("bytes=0-8388607"))]);
+    let fixture = start_with(
+        refresh_credential(),
+        vec![
+            token_answer(),
+            listing(&[file("id-2", "a.bin", 1, "rev-1")]),
+            opened(&location),
+            listing(&[file("id-2", "a.bin", 1, "rev-3")]),
+        ],
+    );
+    let mut writer = writer_at(&fixture, "/a.bin", stale).await;
+    writer.write_all(&pattern(PIECE + 1)).await.unwrap();
+    let error = writer.close().await.unwrap_err();
+    assert_eq!(kind_of(&error), ErrorKind::PreconditionFailed);
+    assert_eq!(recorded(&log).len(), 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_small_stream_to_a_wrong_path_fails_close_with_its_kind() {
+    let cases: Vec<(&str, Vec<Vec<u8>>, ErrorKind)> = vec![
+        ("/nope/a.bin", vec![listing(&[])], ErrorKind::NotFound),
+        (
+            "/d",
+            vec![listing(&[folder("id-1", "d")])],
+            ErrorKind::IsADirectory,
+        ),
+        (
+            "/f/x",
+            vec![listing(&[file("id-1", "f", 1, "rev-1")])],
+            ErrorKind::NotADirectory,
+        ),
+    ];
+    for (path, answers, kind) in cases {
+        let fixture = start(answers);
+        let mut writer = writer_at(&fixture, path, Condition::None).await;
+        writer.write_all(b"abc").await.unwrap();
+        let error = writer.close().await.unwrap_err();
+        assert_eq!(kind_of(&error), kind, "{path}");
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_piece_answered_503_fails_the_stream_and_nothing_more_is_sent() {
+    let (location, log) = session_server(vec![failure("503 Service Unavailable", "{}")]);
+    let fixture = start_with(refresh_credential(), api_for_new(&location, vec![]));
+    let mut writer = writer_at(&fixture, "/a.bin", Condition::None).await;
+    let error = writer.write_all(&pattern(PIECE + 1)).await.unwrap_err();
+    assert_eq!(kind_of(&error), ErrorKind::Unavailable);
+    let api_sent = fixture.targets().len();
+    assert!(writer.write_all(b"x").await.is_err());
+    assert!(writer.close().await.is_err());
+    assert_eq!(fixture.targets().len(), api_sent);
+    assert_eq!(recorded(&log).len(), 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_piece_answered_503_then_308_is_sent_twice_and_the_stream_goes_on() {
+    let (location, log) = session_server(vec![
+        failure("503 Service Unavailable", "{}"),
+        more(Some("bytes=0-8388607")),
+        ok(&file("id-2", "a.bin", 1, "rev-1")),
+    ]);
+    let fixture = start_with_attempts(refresh_credential(), 2, api_for_new(&location, vec![]));
+    let mut writer = writer_at(&fixture, "/a.bin", Condition::None).await;
+    writer.write_all(&pattern(PIECE + 1)).await.unwrap();
+    writer.close().await.unwrap();
+    assert_eq!(
+        ranges(&log),
+        [
+            "bytes 0-8388607/*",
+            "bytes 0-8388607/*",
+            "bytes 8388608-8388608/8388609"
+        ]
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_largest_body_a_stream_sends_is_one_piece() {
+    let (location, log) = session_server(vec![
+        more(Some("bytes=0-8388607")),
+        more(Some("bytes=0-16777215")),
+        ok(&file("id-2", "a.bin", 1, "rev-1")),
+    ]);
+    let fixture = start_with(refresh_credential(), api_for_new(&location, vec![]));
+    let mut writer = writer_at(&fixture, "/a.bin", Condition::None).await;
+    for chunk in pattern(20 * 1024 * 1024).chunks(3 * 1024 * 1024) {
+        writer.write_all(chunk).await.unwrap();
+    }
+    writer.close().await.unwrap();
+    let largest = recorded(&log)
+        .iter()
+        .map(|seen| seen.body.len())
+        .max()
+        .unwrap();
+    assert_eq!(largest, PIECE);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_writer_dropped_after_nine_mebibytes_logs_one_error_and_stores_nothing() {
+    let (location, log) = session_server(vec![more(Some("bytes=0-8388607"))]);
+    let fixture = start_with(refresh_credential(), api_for_new(&location, vec![]));
+    let mut writer = writer_at(&fixture, "/a.bin", Condition::None).await;
+    writer.write_all(&pattern(9 * 1024 * 1024)).await.unwrap();
+    let logged = Arc::new(AtomicUsize::new(0));
+    with_default(CountsErrors(Arc::clone(&logged)), || drop(writer));
+    assert_eq!(logged.load(Ordering::SeqCst), 1);
+    assert_eq!(recorded(&log).len(), 1);
+    assert!(
+        fixture
+            .requests()
+            .iter()
+            .all(|seen| seen.method != "PUT" && seen.method != "PATCH")
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_writer_dropped_after_three_bytes_logs_one_error_and_sends_nothing() {
+    let fixture = start(vec![]);
+    let mut writer = writer_at(&fixture, "/a.bin", Condition::None).await;
+    writer.write_all(b"abc").await.unwrap();
+    let logged = Arc::new(AtomicUsize::new(0));
+    with_default(CountsErrors(Arc::clone(&logged)), || drop(writer));
+    assert_eq!(logged.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.targets().len(), 0);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_closed_writer_logs_no_error() {
+    let fixture = start(vec![listing(&[]), ok(&file("id-2", "a.bin", 3, "rev-1"))]);
+    let mut writer = writer_at(&fixture, "/a.bin", Condition::None).await;
+    writer.write_all(b"abc").await.unwrap();
+    writer.close().await.unwrap();
+    let logged = Arc::new(AtomicUsize::new(0));
+    with_default(CountsErrors(Arc::clone(&logged)), || drop(writer));
+    assert_eq!(logged.load(Ordering::SeqCst), 0);
 }

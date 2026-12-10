@@ -1,5 +1,7 @@
 //! A folder of Google Drive as a `Bucket`, over Drive's HTTP API.
 
+mod streams;
+
 use super::paths::lexical;
 use super::{Bucket, Condition, Depth, Guarantee, Guarantees, RevisionToken};
 use crate::error::{ErrorKind, Result, StorageError};
@@ -10,7 +12,9 @@ use aws_lc_rs::signature::{RSA_PKCS1_SHA256, RsaKeyPair};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use core::fmt;
+use core::future::ready;
 use core::time::Duration;
+use futures_io::{AsyncRead, AsyncWrite};
 use reqwest::{Client, RequestBuilder, Response};
 use rustls_pki_types::PrivatePkcs8KeyDer;
 use rustls_pki_types::pem::PemObject as _;
@@ -36,6 +40,9 @@ const LIST_FIELDS: &str =
 
 /// The most bytes one upload request carries.
 const ONE_REQUEST_LIMIT: usize = 5_000_000;
+
+/// The status a session answers a piece with when it holds the piece and wants more.
+const RESUME_INCOMPLETE: u16 = 308;
 
 /// The permission a token is asked for.
 const SCOPE: &str = "https://www.googleapis.com/auth/drive";
@@ -221,6 +228,16 @@ impl DriveFile {
             size: None,
         }
     }
+}
+
+/// What a write at a path needs, once its checks passed.
+struct Target {
+    /// The file now at the path, if any.
+    existing: Option<DriveFile>,
+    /// The folder the file goes in.
+    folder: DriveFile,
+    /// The file's name.
+    name: String,
 }
 
 /// The answer to the creation of an item.
@@ -700,6 +717,38 @@ impl GoogleDriveBucket {
         )
     }
 
+    /// Open an upload session for a new file, or for the file `existing`, and answer its address.
+    async fn open_session(&self, existing: Option<&str>, described: &str) -> Result<String> {
+        let query = [
+            ("uploadType", "resumable"),
+            ("supportsAllDrives", "true"),
+            ("fields", UPLOAD_FIELDS),
+        ];
+        let opened = if let Some(id) = existing {
+            let url = format!("{}/upload/drive/v3/files/{id}", self.api);
+            self.send(|client| client.patch(&url).query(&query).body(Vec::new()))
+                .await?
+        } else {
+            let url = format!("{}/upload/drive/v3/files", self.api);
+            self.send(|client| {
+                client
+                    .post(&url)
+                    .query(&query)
+                    .header("Content-Type", "application/json; charset=UTF-8")
+                    .body(described.to_owned())
+            })
+            .await?
+        };
+        opened
+            .headers()
+            .get("location")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                StorageError::new(ErrorKind::Other, "the answer carries no Location header")
+            })
+    }
+
     /// The folder at `names`, or the error a path that is no folder answers.
     async fn parent_folder(&self, names: &[String]) -> Result<DriveFile> {
         match self.resolve(names).await? {
@@ -719,6 +768,24 @@ impl GoogleDriveBucket {
         condition: &Condition,
     ) -> Result<RevisionToken> {
         let (_, names) = split(path)?;
+        let target = self.put_target(&names, condition).await?;
+        let described = json!({"name": target.name, "parents": [target.folder.id]}).to_string();
+        let existing_id = target.existing.map(|found| found.id);
+        let stored = if bytes.len() > ONE_REQUEST_LIMIT {
+            self.upload_session(existing_id.as_deref(), &described, bytes)
+                .await?
+        } else if let Some(id) = existing_id {
+            self.upload_over(&id, bytes).await?
+        } else {
+            self.upload_new(&described, bytes).await?
+        };
+        token_of(&stored)
+    }
+
+    /// The folder, the name and the file now there for a write at `names`, once the checks of a
+    /// write have passed: a folder at the path is `IsADirectory`, a missing parent `NotFound`, a
+    /// file above `NotADirectory`, and then `condition` must hold.
+    async fn put_target(&self, names: &[String], condition: &Condition) -> Result<Target> {
         let Some((name, parent)) = names.split_last() else {
             return Err(StorageError::from_kind(ErrorKind::IsADirectory));
         };
@@ -729,26 +796,16 @@ impl GoogleDriveBucket {
             }
             Found::Missing => return Err(StorageError::from_kind(ErrorKind::NotFound)),
         };
-        let existing = self
-            .children(&folder.id, Some(name))
-            .await?
-            .into_iter()
-            .next();
+        let existing = self.entry_named(&folder.id, name).await?;
         if existing.as_ref().is_some_and(DriveFile::is_folder) {
             return Err(StorageError::from_kind(ErrorKind::IsADirectory));
         }
         check(condition, existing.as_ref())?;
-        let described = json!({"name": name, "parents": [folder.id]}).to_string();
-        let existing_id = existing.map(|found| found.id);
-        let stored = if bytes.len() > ONE_REQUEST_LIMIT {
-            self.upload_session(existing_id.as_deref(), &described, bytes)
-                .await?
-        } else if let Some(id) = existing_id {
-            self.upload_over(&id, bytes).await?
-        } else {
-            self.upload_new(&described, bytes).await?
-        };
-        token_of(&stored)
+        Ok(Target {
+            existing,
+            folder,
+            name: name.clone(),
+        })
     }
 
     /// Whether the root folder can be read.
@@ -930,6 +987,27 @@ impl GoogleDriveBucket {
             .map_err(request_failed)
     }
 
+    /// `PUT` `body` to the upload session at `address` with the `Content-Range` `range`, sending no
+    /// token and repeating as `send` does; the answer is a success or a 308, any other is an error.
+    async fn session_put(&self, address: &str, range: &str, body: &[u8]) -> Result<Response> {
+        self.repeated(|| async {
+            let sent = self
+                .client
+                .put(address)
+                .header("Content-Type", "application/octet-stream")
+                .header("Content-Range", range)
+                .body(body.to_vec())
+                .send()
+                .await
+                .map_err(request_failed)?;
+            if sent.status().as_u16() == RESUME_INCOMPLETE {
+                return Ok(sent);
+            }
+            Self::finish(sent).await
+        })
+        .await
+    }
+
     /// Create a file, in one request.
     async fn upload_new(&self, described: &str, bytes: &[u8]) -> Result<DriveFile> {
         let boundary = boundary_for(bytes);
@@ -985,34 +1063,7 @@ impl GoogleDriveBucket {
         described: &str,
         bytes: &[u8],
     ) -> Result<DriveFile> {
-        let query = [
-            ("uploadType", "resumable"),
-            ("supportsAllDrives", "true"),
-            ("fields", UPLOAD_FIELDS),
-        ];
-        let opened = if let Some(id) = existing {
-            let url = format!("{}/upload/drive/v3/files/{id}", self.api);
-            self.send(|client| client.patch(&url).query(&query).body(Vec::new()))
-                .await?
-        } else {
-            let url = format!("{}/upload/drive/v3/files", self.api);
-            self.send(|client| {
-                client
-                    .post(&url)
-                    .query(&query)
-                    .header("Content-Type", "application/json; charset=UTF-8")
-                    .body(described.to_owned())
-            })
-            .await?
-        };
-        let location = opened
-            .headers()
-            .get("location")
-            .and_then(|value| value.to_str().ok())
-            .ok_or_else(|| {
-                StorageError::new(ErrorKind::Other, "the answer carries no Location header")
-            })?
-            .to_owned();
+        let location = self.open_session(existing, described).await?;
         let answer = self
             .repeated(|| async {
                 let sent = self
@@ -1110,6 +1161,17 @@ impl Bucket for GoogleDriveBucket {
     }
 
     #[inline]
+    fn read_stream<'bucket, 'call>(
+        &'bucket self,
+        path: &'call Path,
+    ) -> BoxFuture<'call, Result<Box<dyn AsyncRead + Send + Unpin + 'bucket>>>
+    where
+        'bucket: 'call,
+    {
+        Box::pin(streams::read_stream(self, path))
+    }
+
+    #[inline]
     fn remove_folder<'call>(&'call self, path: &'call Path) -> BoxFuture<'call, Result<()>> {
         Box::pin(self.remove_folder_now(path))
     }
@@ -1121,6 +1183,18 @@ impl Bucket for GoogleDriveBucket {
         to: &'call Path,
     ) -> BoxFuture<'call, Result<()>> {
         Box::pin(self.rename_now(from, to))
+    }
+
+    #[inline]
+    fn write_stream<'bucket, 'call>(
+        &'bucket self,
+        path: &'call Path,
+        condition: Condition,
+    ) -> BoxFuture<'call, Result<Box<dyn AsyncWrite + Send + Unpin + 'bucket>>>
+    where
+        'bucket: 'call,
+    {
+        Box::pin(ready(streams::write_stream(self, path, condition)))
     }
 }
 
