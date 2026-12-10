@@ -49,6 +49,22 @@ lint-features:
     cargo clippy --all-targets --features process,minio,s3 -- -D warnings
     cargo clippy --all-targets --features zip,minio,s3 -- -D warnings
     cargo clippy --all-targets --features process,zip,minio,s3 -- -D warnings
+    cargo clippy --all-targets --features gdrive -- -D warnings
+    cargo clippy --all-targets --features process,gdrive -- -D warnings
+    cargo clippy --all-targets --features zip,gdrive -- -D warnings
+    cargo clippy --all-targets --features minio,gdrive -- -D warnings
+    cargo clippy --all-targets --features s3,gdrive -- -D warnings
+    cargo clippy --all-targets --features process,zip,gdrive -- -D warnings
+    cargo clippy --all-targets --features process,minio,gdrive -- -D warnings
+    cargo clippy --all-targets --features process,s3,gdrive -- -D warnings
+    cargo clippy --all-targets --features zip,minio,gdrive -- -D warnings
+    cargo clippy --all-targets --features zip,s3,gdrive -- -D warnings
+    cargo clippy --all-targets --features minio,s3,gdrive -- -D warnings
+    cargo clippy --all-targets --features process,zip,minio,gdrive -- -D warnings
+    cargo clippy --all-targets --features process,zip,s3,gdrive -- -D warnings
+    cargo clippy --all-targets --features process,minio,s3,gdrive -- -D warnings
+    cargo clippy --all-targets --features zip,minio,s3,gdrive -- -D warnings
+    cargo clippy --all-targets --features process,zip,minio,s3,gdrive -- -D warnings
 
 # Run tests across every feature combination that ships
 test-features:
@@ -69,6 +85,22 @@ test-features:
     cargo test --features process,minio,s3
     cargo test --features zip,minio,s3
     cargo test --features process,zip,minio,s3
+    cargo test --features gdrive
+    cargo test --features process,gdrive
+    cargo test --features zip,gdrive
+    cargo test --features minio,gdrive
+    cargo test --features s3,gdrive
+    cargo test --features process,zip,gdrive
+    cargo test --features process,minio,gdrive
+    cargo test --features process,s3,gdrive
+    cargo test --features zip,minio,gdrive
+    cargo test --features zip,s3,gdrive
+    cargo test --features minio,s3,gdrive
+    cargo test --features process,zip,minio,gdrive
+    cargo test --features process,zip,s3,gdrive
+    cargo test --features process,minio,s3,gdrive
+    cargo test --features zip,minio,s3,gdrive
+    cargo test --features process,zip,minio,s3,gdrive
 
 # The opt-in expensive tests compile only under `cfg(slow_tests)`, which no other
 # recipe sets.

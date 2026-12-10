@@ -1168,7 +1168,7 @@ async fn directory_entries_stay_off_the_zip64_path() {
         .collect();
     assert_eq!(directories.len(), 4);
     for name in directories {
-        assert_eq!(local_extra_field(&archive, &name), Vec::new());
+        assert_eq!(local_extra_field(&archive, &name), Vec::<u8>::new());
     }
 }
 
@@ -1451,7 +1451,7 @@ async fn zip64_when_needed_leaves_a_small_file_with_real_sizes_and_version_two()
 
     let names = entry_names(&archive);
     for name in &names {
-        assert_eq!(local_extra_field(&archive, name), Vec::new());
+        assert_eq!(local_extra_field(&archive, name), Vec::<u8>::new());
     }
     assert_real_sizes(&archive);
     let version_two = vec![vec![20_u8, 0]; names.len()];
@@ -1474,7 +1474,7 @@ async fn zip64_when_needed_turns_on_at_two_gibibytes_and_not_a_byte_below() {
     let without = archive_with(&below, "/proj", options()).await;
     let with = archive_with(&at, "/proj", options()).await;
 
-    assert_eq!(local_extra_field(&without, "README.md"), Vec::new());
+    assert_eq!(local_extra_field(&without, "README.md"), Vec::<u8>::new());
     assert!(local_extra_field(&with, "README.md").starts_with(&ZIP64_EXTRA_FIELD_HEADER));
 }
 
