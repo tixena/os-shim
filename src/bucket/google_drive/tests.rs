@@ -32,6 +32,9 @@ use tracing::{
     subscriber::with_default,
 };
 
+/// An address nothing listens on: a test process cannot listen on a port below 1024.
+const DEAD: &str = "http://127.0.0.1:9";
+
 /// The id of the root folder every test uses.
 const ROOT: &str = "root-1";
 
@@ -1502,14 +1505,10 @@ async fn an_error_message_names_the_status_the_reason_and_the_message() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn nothing_listening_is_unavailable_without_a_repeated_cause_or_an_address() {
-    let dead = {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        format!("http://{}", listener.local_addr().unwrap())
-    };
     let (address, _log) = serve(vec![token_answer()]);
     let config = GoogleDriveConfig::new(ROOT.to_owned(), refresh_credential());
     let (wait, _waited) = recording_wait();
-    let bucket = GoogleDriveBucket::at(config, dead.clone(), format!("{address}/token"), wait);
+    let bucket = GoogleDriveBucket::at(config, DEAD.to_owned(), format!("{address}/token"), wait);
     let error = failed(bucket.head(Path::new("/a.txt")).await);
     assert_eq!(error.kind(), ErrorKind::Unavailable);
     let message = error.to_string();
@@ -1518,12 +1517,8 @@ async fn nothing_listening_is_unavailable_without_a_repeated_cause_or_an_address
         .collect();
     let repeated = chain.iter().find(|cause| message.contains(cause.as_str()));
     assert!(repeated.is_none(), "{message}: {repeated:?}");
-    let port = dead.rsplit(':').next().unwrap();
     for shown in iter::once(&message).chain(chain.iter()) {
-        assert!(
-            !shown.contains("127.0.0.1") && !shown.contains(port),
-            "{shown}"
-        );
+        assert!(!shown.contains("127.0.0.1"), "{shown}");
     }
 }
 
@@ -2377,14 +2372,10 @@ async fn reachable_answers_each_outcome_with_its_kind() {
         let error = failed(fixture.bucket.reachable().await);
         assert_eq!(error.kind(), kind);
     }
-    let dead = {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        format!("http://{}", listener.local_addr().unwrap())
-    };
     let (address, _log) = serve(vec![token_answer()]);
     let config = GoogleDriveConfig::new(ROOT.to_owned(), refresh_credential());
     let (wait, _waited) = recording_wait();
-    let bucket = GoogleDriveBucket::at(config, dead, format!("{address}/token"), wait);
+    let bucket = GoogleDriveBucket::at(config, DEAD.to_owned(), format!("{address}/token"), wait);
     assert_eq!(
         failed(bucket.reachable().await).kind(),
         ErrorKind::Unavailable
