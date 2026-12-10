@@ -75,8 +75,10 @@ parity_sequence!(write_replace_over_dir_is_a_directory);
 parity_sequence!(write_truncates);
 
 use crate::System;
-#[cfg(any(minio_tests, s3_tests))]
+#[cfg(any(google_drive_tests, minio_tests, s3_tests))]
 use crate::bucket::Bucket as _;
+#[cfg(google_drive_tests)]
+use crate::bucket::google_drive::{GoogleDriveBucket, GoogleDriveConfig, GoogleDriveCredential};
 use crate::bucket::{Condition, Guarantee, RevisionToken};
 #[cfg(minio_tests)]
 use crate::bucket::{MinioBucket, MinioConfig};
@@ -87,17 +89,19 @@ use crate::mock::MemorySystem;
 use crate::real::RealSystem;
 use crate::streams::{close, read_to_end, write_all};
 use core::time::Duration;
-#[cfg(any(minio_tests, s3_tests))]
+#[cfg(any(google_drive_tests, minio_tests, s3_tests))]
 use std::env;
 use std::env::VarError;
+#[cfg(google_drive_tests)]
+use std::fs;
 use std::path::{Path, PathBuf};
-#[cfg(any(minio_tests, s3_tests))]
+#[cfg(any(google_drive_tests, minio_tests, s3_tests))]
 use std::process;
-#[cfg(minio_tests)]
+#[cfg(any(google_drive_tests, minio_tests))]
 use std::sync::OnceLock;
-#[cfg(minio_tests)]
+#[cfg(any(google_drive_tests, minio_tests))]
 use std::thread;
-#[cfg(minio_tests)]
+#[cfg(any(google_drive_tests, minio_tests))]
 use tokio::runtime::Builder;
 
 #[cfg(any(minio_tests, s3_tests))]
@@ -179,6 +183,68 @@ async fn run_on_aws(name: &str, sequence: impl AsyncFn(&dyn System, &Path)) {
             .remove_folder(Path::new("/"))
             .await,
     );
+}
+
+#[cfg(google_drive_tests)]
+/// The Drive folder the `System` sequences work in, made once per test binary; a name of its own,
+/// so that no other test module creates it too.
+const DRIVE_TESTS: &str = "/os-shim-system-tests";
+
+#[cfg(google_drive_tests)]
+/// The Drive folder and the credential the environment names; each request sent up to five times.
+fn drive_config() -> GoogleDriveConfig {
+    let credential = env::var("OS_SHIM_GOOGLE_DRIVE_SERVICE_ACCOUNT_KEY_FILE").map_or_else(
+        |_| GoogleDriveCredential::RefreshToken {
+            client_id: env::var("OS_SHIM_GOOGLE_DRIVE_CLIENT_ID").unwrap(),
+            client_secret: env::var("OS_SHIM_GOOGLE_DRIVE_CLIENT_SECRET").unwrap(),
+            refresh_token: env::var("OS_SHIM_GOOGLE_DRIVE_REFRESH_TOKEN").unwrap(),
+        },
+        |file| GoogleDriveCredential::ServiceAccountKey(fs::read_to_string(file).unwrap()),
+    );
+    GoogleDriveConfig::new(
+        env::var("OS_SHIM_GOOGLE_DRIVE_ROOT_FOLDER_ID").unwrap(),
+        credential,
+    )
+    .with_max_attempts(5)
+}
+
+#[cfg(google_drive_tests)]
+/// The configuration of a Drive folder that holds `/os-shim-system-tests`, made once per test
+/// binary on a thread of its own.
+fn drive_ready_config() -> GoogleDriveConfig {
+    static CREATED: OnceLock<()> = OnceLock::new();
+    let config = drive_config();
+    CREATED.get_or_init(|| {
+        thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap()
+                        .block_on(
+                            GoogleDriveBucket::new(config.clone())
+                                .create_folder(Path::new(DRIVE_TESTS)),
+                        )
+                        .unwrap();
+                })
+                .join()
+                .unwrap();
+        });
+    });
+    config
+}
+
+#[cfg(google_drive_tests)]
+/// Run `sequence` on Google Drive in a folder of its own, removed afterwards.
+async fn run_on_google_drive(name: &str, sequence: impl AsyncFn(&dyn System, &Path)) {
+    let config = drive_ready_config();
+    let root = PathBuf::from(format!("{DRIVE_TESTS}/{}-{name}", process::id()));
+    let bucket = GoogleDriveBucket::new(config.clone());
+    bucket.create_folder(&root).await.unwrap();
+    let system = RealSystem::with_bucket(GoogleDriveBucket::new(config));
+    sequence(&system, &root).await;
+    drop(bucket.remove_folder(&root).await);
 }
 
 /// Assert both results failed with the same `ErrorKind`.
@@ -1837,6 +1903,46 @@ async fn boxed_systems_answer_the_same_through_dyn_system_on_the_server() {
 #[tokio::test(flavor = "current_thread")]
 async fn parity_remove_file_if_after_a_rewrite_keeps_the_new_file_on_the_server() {
     run_on_the_server(
+        "rewrite_then_release",
+        async |system: &dyn System, root: &Path| {
+            let from_memory =
+                rewrite_then_release_with_the_first_token(&MemorySystem::new(), Path::new("/"))
+                    .await;
+            assert_eq!(
+                rewrite_then_release_with_the_first_token(system, root).await,
+                from_memory
+            );
+        },
+    )
+    .await;
+}
+
+#[cfg(google_drive_tests)]
+#[tokio::test(flavor = "current_thread")]
+async fn the_same_code_runs_on_google_drive() {
+    run_on_google_drive("release_lock", async |system: &dyn System, root: &Path| {
+        release_lock(system, root).await.unwrap();
+    })
+    .await;
+}
+
+#[cfg(google_drive_tests)]
+#[tokio::test(flavor = "current_thread")]
+async fn boxed_systems_answer_the_same_through_dyn_system_on_google_drive() {
+    run_on_google_drive("read_back", async |system: &dyn System, root: &Path| {
+        let memory: Box<dyn System> = Box::new(MemorySystem::new());
+        assert_eq!(
+            read_back(system, root).await,
+            read_back(&*memory, Path::new("/work")).await
+        );
+    })
+    .await;
+}
+
+#[cfg(google_drive_tests)]
+#[tokio::test(flavor = "current_thread")]
+async fn parity_remove_file_if_after_a_rewrite_keeps_the_new_file_on_google_drive() {
+    run_on_google_drive(
         "rewrite_then_release",
         async |system: &dyn System, root: &Path| {
             let from_memory =
