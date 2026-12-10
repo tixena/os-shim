@@ -2,7 +2,8 @@
 //! under conditions, with an in-memory twin for tests.
 //!
 //! Available in every build; `MinioBucket` needs the `minio` feature,
-//! `S3Bucket` the `s3` feature, and `BlockingBucket` either of them.
+//! `S3Bucket` the `s3` feature, `GoogleDriveBucket` the `gdrive` feature, and
+//! `BlockingBucket` any of them.
 //!
 //! # What it is
 //!
@@ -120,6 +121,8 @@ mod interface;
 
 mod defaults;
 pub mod disk;
+#[cfg(feature = "gdrive")]
+pub mod google_drive;
 mod memory;
 mod paths;
 #[cfg(any(feature = "minio", feature = "s3"))]
@@ -159,12 +162,12 @@ use core::future::ready;
 #[cfg(any(feature = "minio", feature = "s3"))]
 use core::iter;
 use futures_io::{AsyncRead, AsyncWrite};
-#[cfg(any(feature = "minio", feature = "s3"))]
+#[cfg(any(feature = "gdrive", feature = "minio", feature = "s3"))]
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 use std::time::SystemTime;
-#[cfg(any(feature = "minio", feature = "s3"))]
+#[cfg(any(feature = "gdrive", feature = "minio", feature = "s3"))]
 use tokio::runtime::{Builder, Runtime};
 
 declare_bucket!();
@@ -578,7 +581,7 @@ impl Default for MemoryBucket {
 /// # Ok(())
 /// # }
 /// ```
-#[cfg(any(feature = "minio", feature = "s3"))]
+#[cfg(any(feature = "gdrive", feature = "minio", feature = "s3"))]
 #[derive(Debug)]
 pub struct BlockingBucket<B> {
     /// The bucket each call reaches.
@@ -587,7 +590,7 @@ pub struct BlockingBucket<B> {
     runtime: Runtime,
 }
 
-#[cfg(any(feature = "minio", feature = "s3"))]
+#[cfg(any(feature = "gdrive", feature = "minio", feature = "s3"))]
 impl<B: Bucket> BlockingBucket<B> {
     /// Add `more` at the end of the file, creating it when missing, and give the new token.
     ///

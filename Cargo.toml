@@ -46,6 +46,21 @@ aws-sdk-s3 = { version = "1.144.0", default-features = false, features = [
     "rt-tokio",
 ], optional = true }
 
+# Bucket clients (optional): Google Drive, over its HTTP API
+reqwest = { version = "0.13.5", default-features = false, features = [
+    "rustls",
+    "json",
+    "query",
+    "form",
+], optional = true }
+serde = { version = "1.0.230", features = ["derive"], optional = true }
+serde_json = { version = "1.0.157", optional = true }
+# Signs a service account's statement; the crate reqwest already brings for TLS
+aws-lc-rs = { version = "1.19.0", optional = true }
+# Reads the PEM of a service account's private key
+rustls-pki-types = { version = "1.16.0", features = ["std"], optional = true }
+base64 = { version = "0.23.1", optional = true }
+
 [target.'cfg(any(unix, target_os = "wasi"))'.dependencies]
 # Raises tempfile's rustix floor to the release that fixes its unsound xattr functions
 rustix = { version = "1.1.6", default-features = false }
@@ -56,6 +71,7 @@ tokio = { version = "1.51.6", features = ["rt", "macros", "test-util"] }
 
 [features]
 default = []
+gdrive = ["dep:tokio", "dep:reqwest", "dep:serde", "dep:serde_json", "dep:aws-lc-rs", "dep:rustls-pki-types", "dep:base64"]
 minio = ["dep:tokio", "dep:aws-sdk-s3"]
 process = ["libc"]
 s3 = ["dep:tokio", "dep:aws-sdk-s3"]

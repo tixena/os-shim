@@ -1,0 +1,1511 @@
+//! Tests of the Google Drive bucket, against a server inside each test.
+
+use super::{GoogleDriveBucket, GoogleDriveConfig, GoogleDriveCredential};
+use crate::bucket::{BlockingBucket, Bucket, Condition, Depth, Guarantee, RevisionToken};
+use crate::error::{ErrorKind, StorageError};
+use alloc::collections::VecDeque;
+use alloc::sync::Arc;
+use aws_lc_rs::encoding::{AsDer, Pkcs8V1Der};
+use aws_lc_rs::rsa::{KeyPair, KeySize};
+use aws_lc_rs::signature::{KeyPair as _, RSA_PKCS1_2048_8192_SHA256, UnparsedPublicKey};
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use core::error::Error as _;
+use core::iter;
+use core::slice;
+use core::str::from_utf8;
+use core::time::Duration;
+use reqwest::Url;
+use serde_json::{Value, json};
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::net::{TcpListener, TcpStream};
+use std::path::Path;
+use std::sync::Mutex;
+use std::thread;
+use std::time::UNIX_EPOCH;
+
+/// The id of the root folder every test uses.
+const ROOT: &str = "root-1";
+
+/// The access token the test token endpoint hands out.
+const TOKEN: &str = "tok-1";
+
+/// The fields every listing asks for.
+const LIST_FIELDS: &str =
+    "nextPageToken,files(id,name,mimeType,size,createdTime,modifiedTime,headRevisionId)";
+
+/// The fields every upload asks for.
+const UPLOAD_FIELDS: &str = "id,name,mimeType,size,createdTime,modifiedTime,headRevisionId";
+
+/// One request the server received.
+#[derive(Clone)]
+struct Seen {
+    /// The `Authorization` header.
+    authorization: Option<String>,
+    /// The body.
+    body: Vec<u8>,
+    /// The `Content-Type` header.
+    content_type: Option<String>,
+    /// The method.
+    method: String,
+    /// The path, with no query.
+    path: String,
+    /// The query, decoded.
+    query: Vec<(String, String)>,
+    /// The `Range` header.
+    range: Option<String>,
+}
+
+impl Seen {
+    /// The decoded form a request body holds.
+    fn form(&self) -> Vec<(String, String)> {
+        let url = Url::parse(&format!(
+            "http://host/?{}",
+            String::from_utf8_lossy(&self.body)
+        ))
+        .unwrap();
+        url.query_pairs()
+            .map(|(name, value)| (name.into_owned(), value.into_owned()))
+            .collect()
+    }
+
+    /// The value of the query parameter `name`.
+    fn param(&self, name: &str) -> Option<&str> {
+        self.query
+            .iter()
+            .find(|pair| pair.0 == name)
+            .map(|pair| pair.1.as_str())
+    }
+
+    /// The method and path, as `GET /path`.
+    fn target(&self) -> String {
+        format!("{} {}", self.method, self.path)
+    }
+}
+
+/// A bucket, and what its server received.
+struct Fixture {
+    /// The bucket under test.
+    bucket: GoogleDriveBucket,
+    /// What the server received.
+    log: Arc<Mutex<Vec<Seen>>>,
+}
+
+impl Fixture {
+    /// The requests the server received so far.
+    fn requests(&self) -> Vec<Seen> {
+        self.log.lock().unwrap().clone()
+    }
+
+    /// The methods and paths the server received so far.
+    fn targets(&self) -> Vec<String> {
+        self.requests().iter().map(Seen::target).collect()
+    }
+}
+
+/// A server that gives `answers` in order, one per request, and records each request.
+fn serve(answers: Vec<Vec<u8>>) -> (String, Arc<Mutex<Vec<Seen>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let pending = Arc::new(Mutex::new(VecDeque::from(answers)));
+    let recorded = Arc::clone(&log);
+    thread::spawn(move || {
+        for incoming in listener.incoming() {
+            let stream = incoming.unwrap();
+            let queue = Arc::clone(&pending);
+            let record = Arc::clone(&recorded);
+            thread::spawn(move || handle(stream, &queue, &record));
+        }
+    });
+    (address, log)
+}
+
+/// Answer each request on `stream` with the next answer, until none is left.
+fn handle(stream: TcpStream, pending: &Mutex<VecDeque<Vec<u8>>>, log: &Mutex<Vec<Seen>>) {
+    let mut writer = stream.try_clone().unwrap();
+    let mut reader = BufReader::new(stream);
+    while let Some(seen) = read_request(&mut reader) {
+        log.lock().unwrap().push(seen);
+        let next = pending.lock().unwrap().pop_front();
+        let Some(answer) = next else { return };
+        if writer.write_all(&answer).is_err() {
+            return;
+        }
+    }
+}
+
+/// The next request on `reader`, or `None` when the connection ends.
+fn read_request(reader: &mut BufReader<TcpStream>) -> Option<Seen> {
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line).ok()? == 0 {
+        return None;
+    }
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next()?.to_owned();
+    let target = parts.next()?.to_owned();
+    let mut length = 0_u64;
+    let mut authorization = None;
+    let mut content_type = None;
+    let mut range = None;
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).ok()?;
+        let Some((name, value)) = line.trim_end().split_once(':') else {
+            break;
+        };
+        let text = value.trim().to_owned();
+        match name.to_ascii_lowercase().as_str() {
+            "authorization" => authorization = Some(text),
+            "content-length" => length = text.parse().unwrap(),
+            "content-type" => content_type = Some(text),
+            "range" => range = Some(text),
+            _ => {}
+        }
+    }
+    let mut body = Vec::new();
+    reader.take(length).read_to_end(&mut body).ok()?;
+    let url = Url::parse(&format!("http://host{target}")).unwrap();
+    Some(Seen {
+        authorization,
+        body,
+        content_type,
+        method,
+        path: url.path().to_owned(),
+        query: url
+            .query_pairs()
+            .map(|(name, value)| (name.into_owned(), value.into_owned()))
+            .collect(),
+        range,
+    })
+}
+
+/// An HTTP answer with `status`, the header lines in `headers` and `body`.
+fn reply(status: &str, headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
+    let mut head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\n", body.len());
+    for header in headers {
+        head = format!("{head}{}: {}\r\n", header.0, header.1);
+    }
+    let mut answer = format!("{head}\r\n").into_bytes();
+    answer.extend_from_slice(body);
+    answer
+}
+
+/// A `200 OK` answer with a JSON body.
+fn ok(body: &Value) -> Vec<u8> {
+    reply(
+        "200 OK",
+        &[("Content-Type", "application/json")],
+        body.to_string().as_bytes(),
+    )
+}
+
+/// An answer with `status` and a JSON `body` given as text.
+fn failure(status: &str, body: &str) -> Vec<u8> {
+    reply(
+        status,
+        &[("Content-Type", "application/json")],
+        body.as_bytes(),
+    )
+}
+
+/// The token endpoint's answer.
+fn token_answer() -> Vec<u8> {
+    ok(&json!({"access_token": TOKEN}))
+}
+
+/// A listing answer holding `files`.
+fn listing(files: &[Value]) -> Vec<u8> {
+    ok(&json!({"files": files}))
+}
+
+/// A folder as a listing shows it.
+fn folder(id: &str, name: &str) -> Value {
+    json!({
+        "id": id,
+        "name": name,
+        "mimeType": "application/vnd.google-apps.folder",
+        "createdTime": "2026-12-10T15:38:56.640Z",
+        "modifiedTime": "2026-12-10T15:38:56.640Z",
+    })
+}
+
+/// A file as a listing shows it.
+fn file(id: &str, name: &str, size: u64, revision: &str) -> Value {
+    json!({
+        "id": id,
+        "name": name,
+        "mimeType": "application/pdf",
+        "size": size.to_string(),
+        "createdTime": "2026-12-10T15:38:56.640Z",
+        "modifiedTime": "2026-12-10T15:38:56.640Z",
+        "headRevisionId": revision,
+    })
+}
+
+/// `file` with its `createdTime` changed.
+fn created(mut item: Value, time: &str) -> Value {
+    item.as_object_mut()
+        .unwrap()
+        .insert("createdTime".to_owned(), json!(time));
+    item
+}
+
+/// The refresh-token credential every test but the service account's uses.
+fn refresh_credential() -> GoogleDriveCredential {
+    GoogleDriveCredential::RefreshToken {
+        client_id: "client-1".to_owned(),
+        client_secret: "secret-1".to_owned(),
+        refresh_token: "refresh-1".to_owned(),
+    }
+}
+
+/// A bucket with `credential`, over a server that gives `answers`.
+fn start_with(credential: GoogleDriveCredential, answers: Vec<Vec<u8>>) -> Fixture {
+    let (address, log) = serve(answers);
+    let config = GoogleDriveConfig::new(ROOT.to_owned(), credential);
+    let bucket = GoogleDriveBucket::at(config, address.clone(), format!("{address}/token"));
+    Fixture { bucket, log }
+}
+
+/// A bucket over a server that gives the token, then `answers`.
+fn start(answers: Vec<Vec<u8>>) -> Fixture {
+    let mut all = vec![token_answer()];
+    all.extend(answers);
+    start_with(refresh_credential(), all)
+}
+
+/// Check that `seen` is a listing of `query` that carries the fixed parameters.
+fn assert_listing(seen: &Seen, query: &str) {
+    assert_eq!(seen.method, "GET");
+    assert_eq!(seen.path, "/drive/v3/files");
+    assert_eq!(seen.param("q"), Some(query));
+    assert_eq!(seen.param("fields"), Some(LIST_FIELDS));
+    assert_eq!(seen.param("pageSize"), Some("1000"));
+    assert_eq!(seen.param("supportsAllDrives"), Some("true"));
+    assert_eq!(seen.param("includeItemsFromAllDrives"), Some("true"));
+    assert_eq!(seen.authorization.as_deref(), Some("Bearer tok-1"));
+}
+
+/// The query of a listing of the entries named `name` in the folder `parent`.
+fn by_name(parent: &str, name: &str) -> String {
+    format!("'{parent}' in parents and trashed = false and name = '{name}'")
+}
+
+/// A service account's key file around a key generated here, with that key; `private_key` replaces
+/// the PEM when it is not empty.
+fn service_account_key(private_key: &str) -> (String, KeyPair) {
+    let pair = KeyPair::generate(KeySize::Rsa2048).unwrap();
+    let der = AsDer::<Pkcs8V1Der<'static>>::as_der(&pair).unwrap();
+    let encoded = STANDARD.encode(der.as_ref());
+    let lines: Vec<&str> = encoded
+        .as_bytes()
+        .chunks(64)
+        .map(|chunk| from_utf8(chunk).unwrap())
+        .collect();
+    let pem = format!(
+        "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+        lines.join("\n")
+    );
+    let text = if private_key.is_empty() {
+        pem
+    } else {
+        private_key.to_owned()
+    };
+    let file = json!({
+        "type": "service_account",
+        "client_email": "svc@example.test",
+        "private_key": text,
+        "private_key_id": "kid-1",
+    });
+    (file.to_string(), pair)
+}
+
+/// Decode the base64url JSON `part` of a signed statement.
+fn decoded(part: &str) -> Value {
+    serde_json::from_slice(&URL_SAFE_NO_PAD.decode(part).unwrap()).unwrap()
+}
+
+/// The number the JSON object `value` holds under `name`.
+fn number(value: &Value, name: &str) -> u64 {
+    value.get(name).unwrap().as_u64().unwrap()
+}
+
+/// The `index`th of `items`.
+fn nth<T>(items: &[T], index: usize) -> &T {
+    let found = items.get(index);
+    found.unwrap()
+}
+
+/// The text the JSON object `value` holds under `name`.
+fn text(value: &Value, name: &str) -> String {
+    value.get(name).unwrap().as_str().unwrap().to_owned()
+}
+
+/// The error of a future that must fail.
+fn failed<T>(result: Result<T, StorageError>) -> StorageError {
+    result.err().unwrap()
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn new_sends_nothing() {
+    let (address, log) = serve(vec![]);
+    let config = GoogleDriveConfig::new(ROOT.to_owned(), refresh_credential());
+    let _bucket = GoogleDriveBucket::at(config, address.clone(), format!("{address}/token"));
+    assert!(log.lock().unwrap().is_empty());
+}
+
+#[test]
+fn the_public_constructor_takes_a_configuration() {
+    let config = GoogleDriveConfig::new(ROOT.to_owned(), refresh_credential());
+    assert_eq!(
+        format!("{:?}", GoogleDriveBucket::new(config)),
+        "GoogleDriveBucket { root_folder_id: \"root-1\", .. }"
+    );
+}
+
+#[test]
+fn a_blocking_bucket_wraps_a_google_drive_bucket() {
+    let config = GoogleDriveConfig::new(ROOT.to_owned(), refresh_credential());
+    let _blocking = BlockingBucket::new(GoogleDriveBucket::new(config)).unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_dyn_bucket_holds_a_google_drive_bucket() {
+    let fixture = start(vec![listing(&[file("id-1", "a.txt", 3, "rev-1")])]);
+    let store: Arc<dyn Bucket> = Arc::new(fixture.bucket);
+    let metadata = store.head(Path::new("/a.txt")).await.unwrap();
+    assert!(metadata.is_file);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn debug_prints_no_secret() {
+    let (key_file, _pair) = service_account_key("");
+    let key = GoogleDriveCredential::ServiceAccountKey(key_file.clone());
+    let refresh = refresh_credential();
+    let shown_key = format!("{key:?}");
+    let shown_refresh = format!("{refresh:?}");
+    assert_eq!(shown_key, "ServiceAccountKey(\"<redacted>\")");
+    assert_eq!(
+        shown_refresh,
+        "RefreshToken { client_id: \"client-1\", client_secret: \"<redacted>\", refresh_token: \"<redacted>\" }"
+    );
+    let config = GoogleDriveConfig::new(ROOT.to_owned(), refresh_credential());
+    let shown_config = format!("{config:?}");
+    assert!(shown_config.contains("<redacted>"));
+    for secret in ["secret-1", "refresh-1"] {
+        assert!(!shown_config.contains(secret), "{shown_config}");
+    }
+    let fixture = start(vec![listing(&[file("id-1", "a.txt", 3, "rev-1")])]);
+    fixture.bucket.head(Path::new("/a.txt")).await.unwrap();
+    let shown_bucket = format!("{:?}", fixture.bucket);
+    for secret in [TOKEN, "secret-1", "refresh-1"] {
+        assert!(!shown_bucket.contains(secret), "{shown_bucket}");
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_refresh_token_login_posts_the_form_and_the_token_is_kept() {
+    let fixture = start(vec![
+        listing(&[file("id-1", "a.txt", 3, "rev-1")]),
+        listing(&[file("id-1", "a.txt", 3, "rev-1")]),
+    ]);
+    fixture.bucket.head(Path::new("/a.txt")).await.unwrap();
+    fixture.bucket.head(Path::new("/a.txt")).await.unwrap();
+    let seen = fixture.requests();
+    assert_eq!(
+        fixture.targets(),
+        ["POST /token", "GET /drive/v3/files", "GET /drive/v3/files"]
+    );
+    let first = seen.first().unwrap();
+    assert_eq!(
+        first.content_type.as_deref(),
+        Some("application/x-www-form-urlencoded")
+    );
+    let form = first.form();
+    let pairs: Vec<(&str, &str)> = form
+        .iter()
+        .map(|pair| (pair.0.as_str(), pair.1.as_str()))
+        .collect();
+    assert_eq!(
+        pairs,
+        [
+            ("grant_type", "refresh_token"),
+            ("client_id", "client-1"),
+            ("client_secret", "secret-1"),
+            ("refresh_token", "refresh-1"),
+        ]
+    );
+    for api in seen.iter().skip(1) {
+        assert_eq!(api.authorization.as_deref(), Some("Bearer tok-1"));
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_service_account_login_posts_a_statement_that_verifies() {
+    let (key_file, pair) = service_account_key("");
+    let fixture = start_with(
+        GoogleDriveCredential::ServiceAccountKey(key_file),
+        vec![
+            token_answer(),
+            listing(&[file("id-1", "a.txt", 3, "rev-1")]),
+        ],
+    );
+    fixture.bucket.head(Path::new("/a.txt")).await.unwrap();
+    let seen = fixture.requests();
+    let form = seen.first().unwrap().form();
+    assert_eq!(
+        form.first().unwrap(),
+        &(
+            "grant_type".to_owned(),
+            "urn:ietf:params:oauth:grant-type:jwt-bearer".to_owned()
+        )
+    );
+    let assertion = nth(&form, 1);
+    assert_eq!(assertion.0, "assertion");
+    let parts: Vec<&str> = assertion.1.split('.').collect();
+    assert_eq!(parts.len(), 3);
+    let header = decoded(parts.first().unwrap());
+    assert_eq!(text(&header, "alg"), "RS256");
+    assert_eq!(text(&header, "typ"), "JWT");
+    assert_eq!(text(&header, "kid"), "kid-1");
+    let claims = decoded(nth(&parts, 1));
+    assert_eq!(text(&claims, "iss"), "svc@example.test");
+    assert_eq!(
+        text(&claims, "scope"),
+        "https://www.googleapis.com/auth/drive"
+    );
+    assert_eq!(text(&claims, "aud"), "https://oauth2.googleapis.com/token");
+    assert_eq!(
+        number(&claims, "exp").checked_sub(number(&claims, "iat")),
+        Some(3600)
+    );
+    let signed = format!("{}.{}", parts.first().unwrap(), nth(&parts, 1));
+    let signature = URL_SAFE_NO_PAD.decode(nth(&parts, 2)).unwrap();
+    UnparsedPublicKey::new(&RSA_PKCS1_2048_8192_SHA256, pair.public_key().as_ref())
+        .verify(signed.as_bytes(), &signature)
+        .unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_key_file_that_cannot_sign_is_invalid_input_and_sends_nothing() {
+    let (lacking, _pair) = service_account_key("");
+    let mut lacking_a_field: Value = serde_json::from_str(&lacking).unwrap();
+    lacking_a_field
+        .as_object_mut()
+        .unwrap()
+        .remove("private_key_id");
+    let (not_pkcs8, _other) =
+        service_account_key("-----BEGIN PRIVATE KEY-----\naGVsbG8=\n-----END PRIVATE KEY-----\n");
+    let (not_pem, _third) = service_account_key("not a pem");
+    for key_file in [
+        "this is not json".to_owned(),
+        lacking_a_field.to_string(),
+        not_pkcs8,
+        not_pem,
+    ] {
+        let fixture = start_with(
+            GoogleDriveCredential::ServiceAccountKey(key_file),
+            vec![token_answer()],
+        );
+        let error = failed(fixture.bucket.head(Path::new("/a.txt")).await);
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error}");
+        assert!(fixture.requests().is_empty());
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_token_endpoint_answering_400_is_permission_denied_with_the_answer() {
+    let fixture = start_with(
+        refresh_credential(),
+        vec![failure("400 Bad Request", "{\"error\":\"invalid_grant\"}")],
+    );
+    let error = failed(fixture.bucket.head(Path::new("/a.txt")).await);
+    assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+    let message = error.to_string();
+    assert!(
+        message.contains("400") && message.contains("invalid_grant"),
+        "{message}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_token_endpoint_answering_a_server_failure_is_unavailable() {
+    for status in [
+        "429 Too Many Requests",
+        "500 Internal Server Error",
+        "502 Bad Gateway",
+        "503 Service Unavailable",
+        "504 Gateway Timeout",
+    ] {
+        let fixture = start_with(refresh_credential(), vec![failure(status, "{}")]);
+        let error = failed(fixture.bucket.head(Path::new("/a.txt")).await);
+        assert_eq!(error.kind(), ErrorKind::Unavailable, "{status}");
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_401_gets_one_new_token_and_the_request_is_sent_again() {
+    let fixture = start_with(
+        refresh_credential(),
+        vec![
+            token_answer(),
+            failure("401 Unauthorized", "{}"),
+            ok(&json!({"access_token": "tok-2"})),
+            listing(&[file("id-1", "a.txt", 3, "rev-1")]),
+        ],
+    );
+    let metadata = fixture.bucket.head(Path::new("/a.txt")).await.unwrap();
+    assert!(metadata.is_file);
+    assert_eq!(
+        fixture.targets(),
+        [
+            "POST /token",
+            "GET /drive/v3/files",
+            "POST /token",
+            "GET /drive/v3/files"
+        ]
+    );
+    let seen = fixture.requests();
+    assert_eq!(nth(&seen, 3).authorization.as_deref(), Some("Bearer tok-2"));
+    assert_eq!(nth(&seen, 1).query, nth(&seen, 3).query);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn two_401s_in_a_row_are_permission_denied() {
+    let fixture = start_with(
+        refresh_credential(),
+        vec![
+            token_answer(),
+            failure("401 Unauthorized", "{}"),
+            token_answer(),
+            failure("401 Unauthorized", "{}"),
+        ],
+    );
+    let error = failed(fixture.bucket.head(Path::new("/a.txt")).await);
+    assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+    assert_eq!(fixture.requests().len(), 4);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn get_sends_a_listing_per_name_then_the_download() {
+    let fixture = start(vec![
+        listing(&[folder("id-1", "reports")]),
+        listing(&[file("id-2", "q3.pdf", 22, "rev-1")]),
+        reply("200 OK", &[], b"%PDF-1.7 third quarter"),
+    ]);
+    let (bytes, token) = fixture
+        .bucket
+        .get(Path::new("/reports/q3.pdf"))
+        .await
+        .unwrap();
+    assert_eq!(bytes, b"%PDF-1.7 third quarter");
+    assert_eq!(token.as_str(), "rev-1");
+    assert_eq!(
+        fixture.targets(),
+        [
+            "POST /token",
+            "GET /drive/v3/files",
+            "GET /drive/v3/files",
+            "GET /drive/v3/files/id-2"
+        ]
+    );
+    let seen = fixture.requests();
+    assert_listing(nth(&seen, 1), &by_name(ROOT, "reports"));
+    assert_listing(nth(&seen, 2), &by_name("id-1", "q3.pdf"));
+    let download = nth(&seen, 3);
+    assert_eq!(download.param("alt"), Some("media"));
+    assert_eq!(download.param("supportsAllDrives"), Some("true"));
+    assert_eq!(download.authorization.as_deref(), Some("Bearer tok-1"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_name_is_escaped_in_the_query() {
+    let fixture = start(vec![listing(&[])]);
+    let error = failed(fixture.bucket.get(Path::new("/it's a \\ name.txt")).await);
+    assert_eq!(error.kind(), ErrorKind::NotFound);
+    let seen = fixture.requests();
+    assert_eq!(
+        nth(&seen, 1).param("q"),
+        Some("'root-1' in parents and trashed = false and name = 'it\\'s a \\\\ name.txt'")
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_name_that_differs_only_in_case_is_not_found() {
+    let fixture = start(vec![listing(&[file("id-1", "a.txt", 3, "rev-1")])]);
+    let error = failed(fixture.bucket.head(Path::new("/A.TXT")).await);
+    assert_eq!(error.kind(), ErrorKind::NotFound);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn of_two_entries_with_one_name_the_oldest_then_the_lowest_id_is_the_entry() {
+    let older = created(
+        file("id-9", "a.txt", 1, "rev-old"),
+        "2026-01-01T00:00:00.000Z",
+    );
+    let newer = created(
+        file("id-1", "a.txt", 2, "rev-new"),
+        "2026-06-01T00:00:00.000Z",
+    );
+    let tie_low = file("id-1", "a.txt", 3, "rev-low");
+    let tie_high = file("id-2", "a.txt", 4, "rev-high");
+    let cases = [
+        (vec![older.clone(), newer.clone()], "rev-old"),
+        (vec![newer, older], "rev-old"),
+        (vec![tie_low.clone(), tie_high.clone()], "rev-low"),
+        (vec![tie_high, tie_low], "rev-low"),
+    ];
+    for (entries, expected) in cases {
+        let fixture = start(vec![listing(&entries)]);
+        let metadata = fixture.bucket.head(Path::new("/a.txt")).await.unwrap();
+        assert_eq!(metadata.revision.unwrap().as_str(), expected);
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn google_items_are_not_entries() {
+    let document = json!({"id": "d", "name": "plan", "mimeType": "application/vnd.google-apps.document", "createdTime": "2020-01-01T00:00:00.000Z", "modifiedTime": "2020-01-01T00:00:00.000Z"});
+    let shortcut = json!({"id": "s", "name": "plan", "mimeType": "application/vnd.google-apps.shortcut", "createdTime": "2020-01-01T00:00:00.000Z", "modifiedTime": "2020-01-01T00:00:00.000Z"});
+    let upload = file("id-up", "plan", 5, "rev-up");
+    let fixture = start(vec![listing(&[document.clone(), shortcut.clone(), upload])]);
+    let metadata = fixture.bucket.head(Path::new("/plan")).await.unwrap();
+    assert_eq!(metadata.revision.unwrap().as_str(), "rev-up");
+    let only_google = [
+        start(vec![listing(slice::from_ref(&document))]),
+        start(vec![listing(slice::from_ref(&shortcut))]),
+    ];
+    for alone in only_google {
+        let error = failed(alone.bucket.get(Path::new("/plan")).await);
+        assert_eq!(error.kind(), ErrorKind::NotFound);
+    }
+    let for_head = start(vec![listing(slice::from_ref(&document))]);
+    assert_eq!(
+        failed(for_head.bucket.head(Path::new("/plan")).await).kind(),
+        ErrorKind::NotFound
+    );
+    let for_delete = start(vec![listing(&[shortcut])]);
+    for_delete
+        .bucket
+        .delete(Path::new("/plan"), &Condition::None)
+        .await
+        .unwrap();
+    assert_eq!(for_delete.requests().len(), 2);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn names_that_are_not_one_name_are_not_entries() {
+    let odd = ["x/y.txt", ".", ".."];
+    let items: Vec<Value> = odd
+        .iter()
+        .map(|name| file("id-1", name, 1, "rev-1"))
+        .collect();
+    let fixture = start(vec![listing(&items)]);
+    let entries = fixture
+        .bucket
+        .list(Path::new("/"), Depth::Children)
+        .await
+        .unwrap();
+    assert!(entries.is_empty());
+    for name in odd {
+        let each = start(vec![listing(&[file("id-1", name, 1, "rev-1")])]);
+        let error = failed(each.bucket.head(Path::new("/x")).await);
+        assert_eq!(error.kind(), ErrorKind::NotFound, "{name}");
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_listing_with_a_next_page_token_is_asked_again() {
+    let first =
+        ok(&json!({"files": [file("id-1", "a.txt", 1, "rev-1")], "nextPageToken": "page-2"}));
+    let fixture = start(vec![first, listing(&[file("id-2", "b.txt", 2, "rev-2")])]);
+    let entries = fixture
+        .bucket
+        .list(Path::new("/"), Depth::Children)
+        .await
+        .unwrap();
+    let names: Vec<_> = entries.iter().map(|entry| entry.path.clone()).collect();
+    assert_eq!(names, [Path::new("/a.txt"), Path::new("/b.txt")]);
+    let seen = fixture.requests();
+    assert_eq!(nth(&seen, 1).param("pageToken"), None);
+    assert_eq!(nth(&seen, 2).param("pageToken"), Some("page-2"));
+    assert_eq!(
+        nth(&seen, 2).param("q"),
+        Some("'root-1' in parents and trashed = false")
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn head_answers_a_root_a_folder_and_a_file() {
+    let root = start(vec![]);
+    let metadata = root.bucket.head(Path::new("/")).await.unwrap();
+    assert!(metadata.is_dir && !metadata.is_file);
+    assert!(root.requests().is_empty());
+
+    let fixture = start(vec![
+        listing(&[folder("id-1", "reports")]),
+        listing(&[folder("id-1", "reports")]),
+        listing(&[file("id-2", "q3.pdf", 22, "rev-1")]),
+    ]);
+    let found = fixture.bucket.head(Path::new("/reports")).await.unwrap();
+    assert!(found.is_dir && !found.is_file);
+    assert_eq!(found.len, 0);
+    assert!(found.revision.is_none());
+    assert_eq!(
+        found.modified,
+        Some(UNIX_EPOCH + Duration::from_millis(1_796_917_136_640))
+    );
+    let again = fixture
+        .bucket
+        .head(Path::new("/reports/q3.pdf"))
+        .await
+        .unwrap();
+    assert!(again.is_file && !again.is_dir);
+    assert_eq!(again.len, 22);
+    assert_eq!(again.revision.unwrap().as_str(), "rev-1");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn head_walks_its_path_every_time() {
+    let fixture = start(vec![
+        listing(&[file("id-1", "a.txt", 3, "rev-1")]),
+        listing(&[file("id-1", "a.txt", 3, "rev-1")]),
+    ]);
+    fixture.bucket.head(Path::new("/a.txt")).await.unwrap();
+    fixture.bucket.head(Path::new("/a.txt")).await.unwrap();
+    assert_eq!(
+        fixture.targets(),
+        ["POST /token", "GET /drive/v3/files", "GET /drive/v3/files"]
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_listing_answered_200_with_a_body_that_is_not_json_is_other() {
+    let fixture = start(vec![reply("200 OK", &[], b"<html>not json</html>")]);
+    let error = failed(fixture.bucket.head(Path::new("/a.txt")).await);
+    assert_eq!(error.kind(), ErrorKind::Other, "{error}");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_time_that_does_not_parse_is_none() {
+    let mut item = file("id-1", "a.txt", 3, "rev-1");
+    item.as_object_mut()
+        .unwrap()
+        .insert("modifiedTime".to_owned(), json!("yesterday"));
+    let fixture = start(vec![listing(&[item])]);
+    let metadata = fixture.bucket.head(Path::new("/a.txt")).await.unwrap();
+    assert!(metadata.modified.is_none());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn get_answers_the_wrong_kinds() {
+    let root = start(vec![]);
+    assert_eq!(
+        failed(root.bucket.get(Path::new("/")).await).kind(),
+        ErrorKind::IsADirectory
+    );
+    assert!(root.requests().is_empty());
+
+    let folder_fixture = start(vec![listing(&[folder("id-1", "reports")])]);
+    assert_eq!(
+        failed(folder_fixture.bucket.get(Path::new("/reports")).await).kind(),
+        ErrorKind::IsADirectory
+    );
+    let below = start(vec![listing(&[file("id-1", "a.txt", 3, "rev-1")])]);
+    assert_eq!(
+        failed(below.bucket.get(Path::new("/a.txt/b")).await).kind(),
+        ErrorKind::NotADirectory
+    );
+    let nothing = start(vec![listing(&[])]);
+    assert_eq!(
+        failed(nothing.bucket.get(Path::new("/a.txt")).await).kind(),
+        ErrorKind::NotFound
+    );
+    let mut item = file("id-1", "a.txt", 3, "rev-1");
+    item.as_object_mut().unwrap().remove("headRevisionId");
+    let untokened = start(vec![listing(&[item])]);
+    let error = failed(untokened.bucket.get(Path::new("/a.txt")).await);
+    assert_eq!(error.kind(), ErrorKind::Other);
+    assert_eq!(error.to_string(), "the answer carries no headRevisionId");
+}
+
+/// The bytes `get_range` answers for a file of `size` bytes, and the `Range` header it sent.
+async fn ranged(
+    size: u64,
+    offset: u64,
+    length: u64,
+    download: Vec<u8>,
+) -> (Vec<u8>, Option<String>) {
+    let fixture = start(vec![
+        listing(&[file("id-1", "a.bin", size, "rev-1")]),
+        download,
+    ]);
+    let bytes = fixture
+        .bucket
+        .get_range(Path::new("/a.bin"), offset, length)
+        .await
+        .unwrap();
+    let requests = fixture.requests();
+    let sent = requests.get(2).map(|seen| seen.range.clone().unwrap());
+    if sent.is_none() {
+        assert_eq!(requests.len(), 2);
+    }
+    (bytes, sent)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn get_range_sends_the_range_it_needs() {
+    let partial = |body: &[u8]| reply("206 Partial Content", &[], body);
+    let (bytes, first) = ranged(22, 5, 3, partial(b"1.7")).await;
+    assert_eq!(bytes, b"1.7");
+    assert_eq!(first.as_deref(), Some("bytes=5-7"));
+    let (_, second) = ranged(10, 8, 100, partial(b"ij")).await;
+    assert_eq!(second.as_deref(), Some("bytes=8-9"));
+    let (_, third) = ranged(10, 0, u64::MAX, partial(b"abcdefghij")).await;
+    assert_eq!(third.as_deref(), Some("bytes=0-9"));
+    let (_, fourth) = ranged(10, 9, u64::MAX, partial(b"j")).await;
+    assert_eq!(fourth.as_deref(), Some("bytes=9-9"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn get_range_that_reaches_nothing_sends_no_download() {
+    let cases = [
+        (10, 10, 5),
+        (10, 99, 5),
+        (10, u64::MAX, 5),
+        (10, 3, 0),
+        (0, 0, 5),
+        (0, 0, 0),
+    ];
+    for (size, offset, length) in cases {
+        let (bytes, sent) = ranged(size, offset, length, partial_never()).await;
+        assert!(
+            bytes.is_empty() && sent.is_none(),
+            "{size} {offset} {length}"
+        );
+    }
+}
+
+/// An answer the tests that send no download never give.
+fn partial_never() -> Vec<u8> {
+    reply("500 Internal Server Error", &[], b"")
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn get_range_answered_416_is_empty() {
+    let (bytes, sent) = ranged(10, 2, 3, reply("416 Range Not Satisfiable", &[], b"")).await;
+    assert_eq!(bytes, b"");
+    assert_eq!(sent.as_deref(), Some("bytes=2-4"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn get_range_answers_the_wrong_kinds_whatever_the_range() {
+    for (offset, length) in [(0, 5), (99, 5), (0, 0)] {
+        let folder_fixture = start(vec![listing(&[folder("id-1", "reports")])]);
+        let error = failed(
+            folder_fixture
+                .bucket
+                .get_range(Path::new("/reports"), offset, length)
+                .await,
+        );
+        assert_eq!(error.kind(), ErrorKind::IsADirectory);
+        let nothing = start(vec![listing(&[])]);
+        let missing = failed(
+            nothing
+                .bucket
+                .get_range(Path::new("/reports"), offset, length)
+                .await,
+        );
+        assert_eq!(missing.kind(), ErrorKind::NotFound);
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn put_of_a_new_file_is_one_multipart_post() {
+    let fixture = start(vec![
+        listing(&[folder("id-1", "reports")]),
+        listing(&[]),
+        ok(&file("id-2", "q3.pdf", 22, "rev-1")),
+    ]);
+    let token = fixture
+        .bucket
+        .put(
+            Path::new("/reports/q3.pdf"),
+            b"%PDF-1.7 third quarter",
+            &Condition::Absent,
+        )
+        .await
+        .unwrap();
+    assert_eq!(token.as_str(), "rev-1");
+    assert_eq!(
+        fixture.targets(),
+        [
+            "POST /token",
+            "GET /drive/v3/files",
+            "GET /drive/v3/files",
+            "POST /upload/drive/v3/files"
+        ]
+    );
+    let seen = fixture.requests();
+    let upload = nth(&seen, 3);
+    assert_eq!(upload.param("uploadType"), Some("multipart"));
+    assert_eq!(upload.param("supportsAllDrives"), Some("true"));
+    assert_eq!(upload.param("fields"), Some(UPLOAD_FIELDS));
+    let content_type = upload.content_type.clone().unwrap();
+    assert_eq!(content_type, "multipart/related; boundary=os-shim-part");
+    let expected = "--os-shim-part\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{\"name\":\"q3.pdf\",\"parents\":[\"id-1\"]}\r\n--os-shim-part\r\nContent-Type: application/octet-stream\r\n\r\n%PDF-1.7 third quarter\r\n--os-shim-part--";
+    assert_eq!(String::from_utf8(upload.body.clone()).unwrap(), expected);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn put_of_bytes_that_hold_the_boundary_uses_another_boundary() {
+    let bytes = b"before --os-shim-part after";
+    let fixture = start(vec![listing(&[]), ok(&file("id-2", "a.bin", 27, "rev-1"))]);
+    fixture
+        .bucket
+        .put(Path::new("/a.bin"), bytes, &Condition::None)
+        .await
+        .unwrap();
+    let seen = fixture.requests();
+    let upload = seen.last().unwrap();
+    let content_type = upload.content_type.clone().unwrap();
+    let boundary = content_type
+        .strip_prefix("multipart/related; boundary=")
+        .unwrap();
+    assert_ne!(boundary, "os-shim-part");
+    assert!(
+        !bytes
+            .windows(boundary.len().saturating_add(2))
+            .any(|window| window == format!("--{boundary}").as_bytes())
+    );
+    let head = format!(
+        "--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{{\"name\":\"a.bin\",\"parents\":[\"root-1\"]}}\r\n--{boundary}\r\nContent-Type: application/octet-stream\r\n\r\n"
+    );
+    let tail = format!("\r\n--{boundary}--");
+    let body = upload.body.strip_prefix(head.as_bytes()).unwrap();
+    assert_eq!(body.strip_suffix(tail.as_bytes()).unwrap(), bytes);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn put_over_an_existing_file_is_one_media_patch() {
+    let fixture = start(vec![
+        listing(&[file("id-7", "a.txt", 3, "rev-1")]),
+        ok(&file("id-7", "a.txt", 5, "rev-2")),
+    ]);
+    let token = fixture
+        .bucket
+        .put(
+            Path::new("/a.txt"),
+            b"hello",
+            &Condition::Matches(RevisionToken::new("rev-1")),
+        )
+        .await
+        .unwrap();
+    assert_eq!(token.as_str(), "rev-2");
+    let seen = fixture.requests();
+    let upload = seen.last().unwrap();
+    assert_eq!(upload.target(), "PATCH /upload/drive/v3/files/id-7");
+    assert_eq!(upload.param("uploadType"), Some("media"));
+    assert_eq!(upload.param("fields"), Some(UPLOAD_FIELDS));
+    assert_eq!(
+        upload.content_type.as_deref(),
+        Some("application/octet-stream")
+    );
+    assert_eq!(upload.body, b"hello");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn put_above_five_million_bytes_opens_a_session() {
+    let bytes = vec![b'x'; 5_000_001];
+    let (address, log) = serve(vec![ok(&file("id-2", "big.bin", 5_000_001, "rev-1"))]);
+    let session = format!("{address}/session/abc");
+    let fixture = start_with(
+        refresh_credential(),
+        vec![
+            token_answer(),
+            listing(&[]),
+            reply("200 OK", &[("Location", &session)], b""),
+        ],
+    );
+    let token = fixture
+        .bucket
+        .put(Path::new("/big.bin"), &bytes, &Condition::None)
+        .await
+        .unwrap();
+    assert_eq!(token.as_str(), "rev-1");
+    let seen = fixture.requests();
+    let opened = seen.last().unwrap();
+    assert_eq!(opened.target(), "POST /upload/drive/v3/files");
+    assert_eq!(opened.param("uploadType"), Some("resumable"));
+    assert_eq!(
+        String::from_utf8(opened.body.clone()).unwrap(),
+        "{\"name\":\"big.bin\",\"parents\":[\"root-1\"]}"
+    );
+    let sent = log.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1);
+    let transfer = sent.first().unwrap();
+    assert_eq!(transfer.target(), "PUT /session/abc");
+    assert!(transfer.authorization.is_none());
+    assert_eq!(
+        transfer.content_type.as_deref(),
+        Some("application/octet-stream")
+    );
+    assert_eq!(transfer.body.len(), 5_000_001);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn put_above_five_million_bytes_over_a_file_patches_the_session() {
+    let bytes = vec![b'x'; 5_000_001];
+    let (address, log) = serve(vec![ok(&file("id-7", "big.bin", 5_000_001, "rev-2"))]);
+    let session = format!("{address}/session/def");
+    let fixture = start(vec![
+        listing(&[file("id-7", "big.bin", 3, "rev-1")]),
+        reply("200 OK", &[("Location", &session)], b""),
+    ]);
+    let token = fixture
+        .bucket
+        .put(Path::new("/big.bin"), &bytes, &Condition::None)
+        .await
+        .unwrap();
+    assert_eq!(token.as_str(), "rev-2");
+    let seen = fixture.requests();
+    let opened = seen.last().unwrap();
+    assert_eq!(opened.target(), "PATCH /upload/drive/v3/files/id-7");
+    assert_eq!(opened.param("uploadType"), Some("resumable"));
+    assert_eq!(opened.body, b"");
+    let sent = log.lock().unwrap().clone();
+    assert_eq!(sent.first().unwrap().target(), "PUT /session/def");
+    assert!(sent.first().unwrap().authorization.is_none());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn put_without_a_revision_in_the_answer_is_other() {
+    let mut item = file("id-2", "a.txt", 1, "rev-1");
+    item.as_object_mut().unwrap().remove("headRevisionId");
+    let fixture = start(vec![listing(&[]), ok(&item)]);
+    let error = failed(
+        fixture
+            .bucket
+            .put(Path::new("/a.txt"), b"x", &Condition::None)
+            .await,
+    );
+    assert_eq!(error.kind(), ErrorKind::Other);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn put_that_must_fail_sends_no_upload() {
+    let rev = || Condition::Matches(RevisionToken::new("rev-9"));
+    let stored = || listing(&[file("id-1", "a.txt", 3, "rev-1")]);
+    let cases: Vec<(&str, Vec<Vec<u8>>, Condition, ErrorKind)> = vec![
+        ("/", vec![], Condition::None, ErrorKind::IsADirectory),
+        (
+            "/d",
+            vec![listing(&[folder("id-1", "d")])],
+            Condition::None,
+            ErrorKind::IsADirectory,
+        ),
+        (
+            "/a.txt/b",
+            vec![stored()],
+            Condition::None,
+            ErrorKind::NotADirectory,
+        ),
+        (
+            "/gone/b",
+            vec![listing(&[])],
+            Condition::None,
+            ErrorKind::NotFound,
+        ),
+        (
+            "/a.txt",
+            vec![stored()],
+            Condition::Absent,
+            ErrorKind::AlreadyExists,
+        ),
+        (
+            "/a.txt",
+            vec![stored()],
+            rev(),
+            ErrorKind::PreconditionFailed,
+        ),
+        (
+            "/a.txt",
+            vec![listing(&[])],
+            rev(),
+            ErrorKind::PreconditionFailed,
+        ),
+    ];
+    for (path, answers, condition, kind) in cases {
+        let fixture = start(answers);
+        let error = failed(fixture.bucket.put(Path::new(path), b"x", &condition).await);
+        assert_eq!(error.kind(), kind, "{path}");
+        assert!(
+            fixture
+                .targets()
+                .iter()
+                .all(|target| !target.contains("upload")),
+            "{path}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn delete_removes_a_file_for_good() {
+    let fixture = start(vec![
+        listing(&[file("id-1", "a.txt", 3, "rev-1")]),
+        reply("204 No Content", &[], b""),
+    ]);
+    fixture
+        .bucket
+        .delete(
+            Path::new("/a.txt"),
+            &Condition::Matches(RevisionToken::new("rev-1")),
+        )
+        .await
+        .unwrap();
+    let seen = fixture.requests();
+    assert_eq!(seen.len(), 3);
+    let removal = seen.last().unwrap();
+    assert_eq!(removal.target(), "DELETE /drive/v3/files/id-1");
+    assert_eq!(removal.param("supportsAllDrives"), Some("true"));
+    assert!(seen.iter().all(|request| request.method != "PATCH"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn delete_of_a_missing_path_succeeds_unless_it_matches() {
+    for condition in [Condition::None, Condition::Absent] {
+        let fixture = start(vec![listing(&[])]);
+        fixture
+            .bucket
+            .delete(Path::new("/a.txt"), &condition)
+            .await
+            .unwrap();
+        assert_eq!(fixture.requests().len(), 2);
+    }
+    let fixture = start(vec![listing(&[])]);
+    let error = failed(
+        fixture
+            .bucket
+            .delete(
+                Path::new("/a.txt"),
+                &Condition::Matches(RevisionToken::new("rev-1")),
+            )
+            .await,
+    );
+    assert_eq!(error.kind(), ErrorKind::PreconditionFailed);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn delete_that_must_fail_sends_no_delete() {
+    let stored = || listing(&[file("id-1", "a.txt", 3, "rev-1")]);
+    let cases: Vec<(&str, Vec<Vec<u8>>, Condition, ErrorKind)> = vec![
+        (
+            "/a.txt",
+            vec![stored()],
+            Condition::Absent,
+            ErrorKind::AlreadyExists,
+        ),
+        (
+            "/a.txt",
+            vec![stored()],
+            Condition::Matches(RevisionToken::new("rev-9")),
+            ErrorKind::PreconditionFailed,
+        ),
+        (
+            "/d",
+            vec![listing(&[folder("id-1", "d")])],
+            Condition::None,
+            ErrorKind::IsADirectory,
+        ),
+        ("/", vec![], Condition::None, ErrorKind::IsADirectory),
+        (
+            "/a.txt/b",
+            vec![stored()],
+            Condition::None,
+            ErrorKind::NotADirectory,
+        ),
+    ];
+    for (path, answers, condition, kind) in cases {
+        let fixture = start(answers);
+        let error = failed(fixture.bucket.delete(Path::new(path), &condition).await);
+        assert_eq!(error.kind(), kind, "{path}");
+        assert!(
+            fixture
+                .requests()
+                .iter()
+                .all(|seen| seen.method != "DELETE"),
+            "{path}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn list_children_sends_one_listing_and_sorts_by_path() {
+    let fixture = start(vec![
+        listing(&[folder("id-1", "reports")]),
+        listing(&[
+            file("id-3", "b.txt", 1, "rev-1"),
+            folder("id-2", "a"),
+            file("id-4", "c.txt", 1, "rev-2"),
+        ]),
+    ]);
+    let entries = fixture
+        .bucket
+        .list(Path::new("/reports/../reports"), Depth::Children)
+        .await
+        .unwrap();
+    let shown: Vec<_> = entries
+        .iter()
+        .map(|entry| (entry.path.clone(), entry.is_dir, entry.is_file))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            (Path::new("/reports/a").to_path_buf(), true, false),
+            (Path::new("/reports/b.txt").to_path_buf(), false, true),
+            (Path::new("/reports/c.txt").to_path_buf(), false, true),
+        ]
+    );
+    assert_eq!(fixture.requests().len(), 3);
+    let seen = fixture.requests();
+    assert_listing(nth(&seen, 2), "'id-1' in parents and trashed = false");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn list_all_sends_one_more_listing_per_folder() {
+    let fixture = start(vec![
+        listing(&[folder("id-1", "a"), file("id-2", "z.txt", 1, "rev-1")]),
+        listing(&[folder("id-3", "b"), file("id-4", "x.txt", 1, "rev-2")]),
+        listing(&[file("id-5", "y.txt", 1, "rev-3")]),
+    ]);
+    let entries = fixture
+        .bucket
+        .list(Path::new("/"), Depth::All)
+        .await
+        .unwrap();
+    let paths: Vec<_> = entries.iter().map(|entry| entry.path.clone()).collect();
+    assert_eq!(
+        paths,
+        [
+            Path::new("/a"),
+            Path::new("/a/b"),
+            Path::new("/a/b/y.txt"),
+            Path::new("/a/x.txt"),
+            Path::new("/z.txt"),
+        ]
+    );
+    assert_eq!(fixture.requests().len(), 4);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn list_of_a_missing_folder_is_empty_and_of_a_file_is_not_a_directory() {
+    let missing = start(vec![listing(&[])]);
+    assert!(
+        missing
+            .bucket
+            .list(Path::new("/gone"), Depth::Children)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let stored = start(vec![listing(&[file("id-1", "a.txt", 1, "rev-1")])]);
+    let error = failed(
+        stored
+            .bucket
+            .list(Path::new("/a.txt"), Depth::Children)
+            .await,
+    );
+    assert_eq!(error.kind(), ErrorKind::NotADirectory);
+    let above = start(vec![listing(&[file("id-1", "a.txt", 1, "rev-1")])]);
+    let below = failed(
+        above
+            .bucket
+            .list(Path::new("/a.txt/b"), Depth::Children)
+            .await,
+    );
+    assert_eq!(below.kind(), ErrorKind::NotADirectory);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn every_row_of_the_error_table_has_its_kind() {
+    let quota = "{\"error\":{\"code\":403,\"message\":\"The user's Drive storage quota has been exceeded.\",\"errors\":[{\"reason\":\"storageQuotaExceeded\"}]}}";
+    let denied = |reason: &str| {
+        format!(
+            "{{\"error\":{{\"code\":403,\"message\":\"no\",\"errors\":[{{\"reason\":\"{reason}\"}}]}}}}"
+        )
+    };
+    let cases: Vec<(&str, String, ErrorKind)> = vec![
+        ("404 Not Found", "{}".to_owned(), ErrorKind::NotFound),
+        (
+            "403 Forbidden",
+            denied("fileNotDownloadable"),
+            ErrorKind::Unsupported,
+        ),
+        (
+            "403 Forbidden",
+            denied("rateLimitExceeded"),
+            ErrorKind::Unavailable,
+        ),
+        (
+            "403 Forbidden",
+            denied("userRateLimitExceeded"),
+            ErrorKind::Unavailable,
+        ),
+        (
+            "429 Too Many Requests",
+            "{}".to_owned(),
+            ErrorKind::Unavailable,
+        ),
+        (
+            "500 Internal Server Error",
+            "{}".to_owned(),
+            ErrorKind::Unavailable,
+        ),
+        ("502 Bad Gateway", "{}".to_owned(), ErrorKind::Unavailable),
+        (
+            "503 Service Unavailable",
+            "{}".to_owned(),
+            ErrorKind::Unavailable,
+        ),
+        (
+            "504 Gateway Timeout",
+            "{}".to_owned(),
+            ErrorKind::Unavailable,
+        ),
+        (
+            "403 Forbidden",
+            denied("insufficientFilePermissions"),
+            ErrorKind::PermissionDenied,
+        ),
+        (
+            "403 Forbidden",
+            quota.to_owned(),
+            ErrorKind::PermissionDenied,
+        ),
+        ("400 Bad Request", "{}".to_owned(), ErrorKind::Other),
+    ];
+    for (status, body, kind) in cases {
+        let fixture = start(vec![
+            listing(&[file("id-1", "a.txt", 3, "rev-1")]),
+            failure(status, &body),
+        ]);
+        let error = failed(fixture.bucket.get(Path::new("/a.txt")).await);
+        assert_eq!(error.kind(), kind, "{status} {body}");
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_error_message_names_the_status_the_reason_and_the_message() {
+    let quota = "{\"error\":{\"code\":403,\"message\":\"The user's Drive storage quota has been exceeded.\",\"errors\":[{\"reason\":\"storageQuotaExceeded\"}]}}";
+    let fixture = start(vec![
+        listing(&[file("id-1", "a.txt", 3, "rev-1")]),
+        failure("403 Forbidden", quota),
+    ]);
+    let error = failed(fixture.bucket.get(Path::new("/a.txt")).await);
+    assert_eq!(
+        error.to_string(),
+        "403 storageQuotaExceeded: The user's Drive storage quota has been exceeded."
+    );
+    let plain = start(vec![
+        listing(&[file("id-1", "a.txt", 3, "rev-1")]),
+        reply("400 Bad Request", &[], b"<html>no</html>"),
+    ]);
+    let other = failed(plain.bucket.get(Path::new("/a.txt")).await);
+    assert_eq!(other.to_string(), "400");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn nothing_listening_is_unavailable_without_a_repeated_cause_or_an_address() {
+    let dead = {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}", listener.local_addr().unwrap())
+    };
+    let (address, _log) = serve(vec![token_answer()]);
+    let config = GoogleDriveConfig::new(ROOT.to_owned(), refresh_credential());
+    let bucket = GoogleDriveBucket::at(config, dead.clone(), format!("{address}/token"));
+    let error = failed(bucket.head(Path::new("/a.txt")).await);
+    assert_eq!(error.kind(), ErrorKind::Unavailable);
+    let message = error.to_string();
+    let chain: Vec<String> = iter::successors(error.source(), |&cause| cause.source())
+        .map(ToString::to_string)
+        .collect();
+    let repeated = chain.iter().find(|cause| message.contains(cause.as_str()));
+    assert!(repeated.is_none(), "{message}: {repeated:?}");
+    let port = dead.rsplit(':').next().unwrap();
+    for shown in iter::once(&message).chain(chain.iter()) {
+        assert!(
+            !shown.contains("127.0.0.1") && !shown.contains(port),
+            "{shown}"
+        );
+    }
+}
+
+#[test]
+fn guarantees_hold_exactly_three_of_the_sixteen() {
+    let held = Arc::new(GoogleDriveBucket::new(GoogleDriveConfig::new(
+        ROOT.to_owned(),
+        refresh_credential(),
+    )))
+    .guarantees();
+    let all = [
+        (Guarantee::AppendIsAtomic, false),
+        (Guarantee::AppendWritesOnlyNewBytes, false),
+        (Guarantee::ConditionalDeleteInOneStep, false),
+        (Guarantee::ConditionalWriteInOneStep, false),
+        (Guarantee::CreateOnlyWriteInOneStep, false),
+        (Guarantee::DroppedWriterKeepsBytes, false),
+        (Guarantee::EmptyFoldersExist, true),
+        (Guarantee::FailedRenameKeepsDestination, false),
+        (Guarantee::FileAndFolderNeverShareAPath, false),
+        (Guarantee::FileRenameIsAtomic, true),
+        (Guarantee::FolderRenameIsAtomic, true),
+        (Guarantee::FuturesNeverWait, false),
+        (Guarantee::ParentCheckInOneStep, false),
+        (Guarantee::ReadersNeverSeePartialWrites, false),
+        (Guarantee::RenameKeepsModificationTime, false),
+        (Guarantee::WalkHonorsGitignore, false),
+    ];
+    for (guarantee, expected) in all {
+        assert_eq!(held.contains(guarantee), expected, "{guarantee:?}");
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_path_that_is_not_absolute_is_invalid_input_and_sends_nothing() {
+    for path in ["a.txt", "/../a"] {
+        let fixture = start(vec![]);
+        let error = failed(fixture.bucket.head(Path::new(path)).await);
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{path}");
+        assert!(fixture.requests().is_empty(), "{path}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn a_name_that_is_not_utf8_is_invalid_input() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let fixture = start(vec![]);
+    let path = Path::new(OsStr::from_bytes(b"/notes/\xff.md"));
+    let error = failed(fixture.bucket.head(path).await);
+    assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    assert!(fixture.requests().is_empty());
+}
+
+#[test]
+fn the_time_parser_pins_google_s_form() {
+    use super::parse_time;
+    assert_eq!(
+        parse_time("2026-12-10T15:38:56.640Z"),
+        Some(UNIX_EPOCH + Duration::from_millis(1_796_917_136_640))
+    );
+    assert_eq!(parse_time("1970-01-01T00:00:00Z"), Some(UNIX_EPOCH));
+    assert_eq!(
+        parse_time("2024-02-29T00:00:00.5Z"),
+        Some(UNIX_EPOCH + Duration::from_millis(1_709_164_800_500))
+    );
+    assert_eq!(parse_time("1969-12-31T23:59:59Z"), None);
+    assert_eq!(parse_time("2026-13-10T15:38:56Z"), None);
+    assert_eq!(parse_time("2026-12-10 15:38:56Z"), None);
+}
