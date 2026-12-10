@@ -9,9 +9,9 @@ A mockable layer between Rust code and the machine it runs on. Code written agai
 | Environment, files, folders, temporary directories (`System`) | `RealSystem` | `MemorySystem` | always |
 | Whether a process is alive (`System::is_pid_alive`) | `RealSystem` | `MemorySystem::with_pid` | `process` |
 | Zip archives of a tree, and trees loaded from archives | `archive`, `System::to_zip_*` | the same, over `MemorySystem` | `zip` |
-| Files and folders in a bucket (`Bucket`) | `DiskBucket`, and `MinioBucket`, `S3Bucket` for S3-compatible stores | `MemoryBucket` | always; `minio`, `s3` for the two clients |
+| Files and folders in a bucket (`Bucket`) | `DiskBucket`; `MinioBucket`, `S3Bucket` for S3-compatible stores; `GoogleDriveBucket` for a Google Drive folder | `MemoryBucket` | always; `minio`, `s3`, `gdrive` for the three clients |
 
-No feature is on by default. os-shim needs Rust 1.89 or newer; the `minio` and `s3` features need 1.94.1, because of the AWS crates.
+No feature is on by default. os-shim needs Rust 1.89 or newer; the `minio` and `s3` features need 1.94.1, because of the AWS crates. The `gdrive` feature builds with 1.89.
 
 ## The system
 
@@ -54,7 +54,7 @@ assert_eq!(loaded.read_to_string(Path::new("/src/main.rs")).await?, "fn main() {
 
 ## Buckets
 
-A `Bucket` holds files and folders, each put and delete under an optional condition. `Bucket`, `DiskBucket` and `MemoryBucket` are in every build. `MinioBucket` needs the `minio` feature, `S3Bucket` needs `s3`, and `BlockingBucket` needs either.
+A `Bucket` holds files and folders, each put and delete under an optional condition. `Bucket`, `DiskBucket` and `MemoryBucket` are in every build. `MinioBucket` needs the `minio` feature, `S3Bucket` needs `s3`, `GoogleDriveBucket` needs `gdrive`, and `BlockingBucket` needs any of the three.
 
 | `Condition` | A put or delete goes ahead only if |
 |---|---|
@@ -108,6 +108,31 @@ let bucket = BlockingBucket::new(MinioBucket::new(config))?;
 
 `S3Config::new(region, bucket, access_key, secret_key)` builds an `S3Bucket` the same way. `with_prefix` on either configuration puts every key under a prefix. Both configurations print the secret key as `<redacted>` in `Debug`. `ensure` on either client creates the bucket when it does not exist; `S3Bucket::ensure` makes it private and takes an optional KMS key to encrypt it with. `reachable` on either client sends one `HEAD` on the bucket: it answers `Ok` when the bucket answers, `NotFound` when the bucket does not exist and `Unavailable` when the server cannot be reached. `head` on `/` sends no request.
 
+### Google Drive
+
+`GoogleDriveBucket` (`gdrive`) is one folder of Google Drive as a bucket. The folder is given by its id, the last part of its address in a browser, and `/` is that folder. It talks to Drive's HTTP API through `reqwest`.
+
+```rust
+use os_shim::bucket::BlockingBucket;
+use os_shim::bucket::google_drive::{GoogleDriveBucket, GoogleDriveConfig, GoogleDriveCredential};
+
+let credential = GoogleDriveCredential::ServiceAccountKey(std::fs::read_to_string("key.json")?);
+let config = GoogleDriveConfig::new(std::env::var("DRIVE_FOLDER_ID")?, credential).with_max_attempts(4);
+let bucket = BlockingBucket::new(GoogleDriveBucket::new(config))?;
+```
+
+The credential is the text of a service account's JSON key file, or `GoogleDriveCredential::RefreshToken` with a person's refresh token and the OAuth client it was given to. The bucket gets its access tokens from Google by itself and asks for the permission `https://www.googleapis.com/auth/drive`. The sign-in in a browser that produces a refresh token is the program's own step. A service account cannot own files, so its folder must be in a shared drive, shared with the account's email address; there it needs the Manager role, the only one Google lets remove a file for good. Both types print their secrets as `<redacted>` in `Debug`. There is no `ensure`: the folder must exist.
+
+Drive differs from an S3 store in ways the bucket cannot hide:
+
+- **A call walks its path.** Drive finds a child by name only through a listing, so every call first sends one listing per name of its path, and keeps no ids between calls. Google prices a listing at 100 quota units, a download at 200 and a write at 50, and gives one credential 325,000 units a minute: a `get` of `/a/b/c/d.pdf` costs 600.
+- **A condition is two steps.** Drive has no conditional request, so a put or a delete under a condition reads the file's revision id and then writes. Two callers at once can both pass. `guarantees()` holds none of `ConditionalWriteInOneStep`, `CreateOnlyWriteInOneStep` and `ConditionalDeleteInOneStep`; check before you build a lock on it.
+- **Two files can share a name.** When a folder holds several entries of one name, the oldest is the entry and the others are not seen. Two puts under `Condition::Absent` at once can leave such a pair.
+- **Some items do not exist for the bucket.** Documents made in Google's own editors (Docs, Sheets, Slides and the like), shortcuts, items in the trash, and items whose name holds a `/` are not listed, and no path reaches them. Every uploaded file, of any type, is a file.
+- **A removal is for good.** Nothing goes to the Drive trash, and `remove_folder` removes everything below the folder, the items the bucket does not show included.
+
+`rename` is one request, for a file or for a folder with everything in it, and `copy` runs on Drive. `read_stream` reads one download piece by piece; `write_stream` sends a file above 8 MiB in pieces of 8 MiB and holds one. `with_max_attempts` repeats a request Google asks to be sent again (a rate limit, a 5xx, no answer), after a wait that doubles from 1 second to 32. `reachable` reads the root folder once.
+
 `BlockingBucket` runs each call on a tokio runtime of its own, so synchronous code needs no runtime; calling it from inside a tokio runtime panics. The `Bucket` trait itself is public and asynchronous code awaits the clients directly. A bucket example:
 
 ```rust
@@ -133,11 +158,11 @@ let bucket = MemoryBucket::default();
 assert!(bucket.guarantees().contains(Guarantee::FolderRenameIsAtomic));
 ```
 
-`DiskBucket` and `MemoryBucket` hold most of them, such as `FileRenameIsAtomic`, `DroppedWriterKeepsBytes` and `RenameKeepsModificationTime`. On the disk, a rename is atomic only within one file system, and the conditional checks are one step only among callers of os-shim, under an advisory lock. `MinioBucket` and `S3Bucket` hold `ConditionalWriteInOneStep`, `CreateOnlyWriteInOneStep` and `EmptyFoldersExist`, and `S3Bucket` also holds `ConditionalDeleteInOneStep`. A rename on either client is a copy and then a delete, so it is not atomic and the file takes the time of the copy.
+`DiskBucket` and `MemoryBucket` hold most of them, such as `FileRenameIsAtomic`, `DroppedWriterKeepsBytes` and `RenameKeepsModificationTime`. On the disk, a rename is atomic only within one file system, and the conditional checks are one step only among callers of os-shim, under an advisory lock. `MinioBucket` and `S3Bucket` hold `ConditionalWriteInOneStep`, `CreateOnlyWriteInOneStep` and `EmptyFoldersExist`, and `S3Bucket` also holds `ConditionalDeleteInOneStep`. A rename on either of those two is a copy and then a delete, so it is not atomic and the file takes the time of the copy. `GoogleDriveBucket` holds `EmptyFoldersExist`, `FileRenameIsAtomic` and `FolderRenameIsAtomic`, and none of the conditional ones.
 
 ## Tests
 
-The in-memory twins are held to their real counterparts by parity tests: the same sequence of operations runs against both and must give the same answers. The `System` sequences run on the real filesystem in the ordinary test run. On a server or on AWS, they and the bucket sequences run only when asked:
+The in-memory twins are held to their real counterparts by parity tests: the same sequence of operations runs against both and must give the same answers. The `System` sequences run on the real filesystem in the ordinary test run. On a server, on AWS or on Google Drive, they and the bucket sequences run only when asked:
 
 | Recipe | Runs |
 |---|---|
@@ -145,6 +170,7 @@ The in-memory twins are held to their real counterparts by parity tests: the sam
 | `just test-slow` | the tests too expensive for every run, such as a four-gibibyte zip64 archive |
 | `just test-minio` | the parity tests on `MinioBucket`, against a RustFS server in a container it starts and removes (needs docker) |
 | `just test-s3` | the parity tests on `S3Bucket`, against the AWS bucket named by `OS_SHIM_S3_REGION` and `OS_SHIM_S3_BUCKET`, with `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`; one test creates and deletes a bucket in `OS_SHIM_S3_ENSURE_REGION`, encrypted with `OS_SHIM_S3_KMS_KEY_ARN` |
+| `just test-google-drive` | the parity tests on `GoogleDriveBucket`, against the Google Drive folder named by `OS_SHIM_GOOGLE_DRIVE_ROOT_FOLDER_ID`, with `OS_SHIM_GOOGLE_DRIVE_SERVICE_ACCOUNT_KEY_FILE`, or with `OS_SHIM_GOOGLE_DRIVE_CLIENT_ID`, `OS_SHIM_GOOGLE_DRIVE_CLIENT_SECRET` and `OS_SHIM_GOOGLE_DRIVE_REFRESH_TOKEN`; it works in the folders `os-shim-tests` and `os-shim-system-tests` and leaves them empty |
 
 ## License
 

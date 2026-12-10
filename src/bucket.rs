@@ -3,7 +3,7 @@
 //!
 //! Available in every build; `MinioBucket` needs the `minio` feature,
 //! `S3Bucket` the `s3` feature, `GoogleDriveBucket` the `gdrive` feature, and
-//! `BlockingBucket` any of them.
+//! `BlockingBucket` any of the three.
 //!
 //! # What it is
 //!
@@ -35,6 +35,9 @@
 //! - `S3Bucket` and `S3Config` (feature `s3`): a client for AWS S3.
 //!   `S3Bucket::ensure` creates the bucket when it is missing: private, in the
 //!   client's region, encrypted with a KMS key when one is given.
+//! - `google_drive::GoogleDriveBucket` and `GoogleDriveConfig` (feature `gdrive`): a
+//!   client for one folder of Google Drive, with a service account's key or a
+//!   person's refresh token. No `ensure`: the folder must exist.
 //! - [`MemoryBucket`]: the same interface over files and folders in memory. No
 //!   server, no network. Clones share the same files.
 //! - [`BlockingBucket`]: wraps any `Bucket` for code that is not async. It owns
@@ -110,8 +113,17 @@
 //!   made only by writing keys below it disappears with its last key. When a
 //!   file and a folder share a path, the file wins: listings leave the folder
 //!   out.
-//! - Credentials are a fixed access key and secret key. There is no session
-//!   token and no environment or profile lookup.
+//! - On `GoogleDriveBucket` every call first lists each name of its path, at
+//!   100 of Google's quota units a listing, and one credential has 325,000 a
+//!   minute. A condition is a read and then a write, so `guarantees()` holds
+//!   none of the three one-step conditions, and two puts under
+//!   `Condition::Absent` at once can leave two files of one name, of which the
+//!   older is the entry. Items made in Google's own editors, shortcuts and
+//!   items whose name holds a `/` do not exist for the bucket. A removal is
+//!   for good: nothing goes to the Drive trash.
+//! - On `MinioBucket` and `S3Bucket` credentials are a fixed access key and
+//!   secret key. There is no session token and no environment or profile
+//!   lookup.
 //! - Revision tokens differ between implementations. A token from
 //!   [`MemoryBucket`] means nothing to a real store, and the reverse.
 //! - [`BlockingBucket`] panics when called from inside a tokio runtime.
@@ -335,7 +347,7 @@ where
 }
 
 /// A value a backend changes every time a file's bytes change: an entity tag on `MinIO` and S3,
-/// a counter in memory, a SHA-256 hash of the bytes on disk.
+/// the head revision id on Google Drive, a counter in memory, a SHA-256 hash of the bytes on disk.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RevisionToken(String);
 
@@ -565,7 +577,7 @@ impl Default for MemoryBucket {
 /// A call from code already inside a tokio runtime panics; such code uses
 /// the asynchronous interface directly.
 ///
-/// Wrap [`MemoryBucket`], `MinioBucket` or `S3Bucket`. The methods take the
+/// Wrap [`MemoryBucket`], `MinioBucket`, `S3Bucket` or `GoogleDriveBucket`. The methods take the
 /// same arguments and return the same results as the `Bucket` trait, without
 /// the futures, and it has no streams. It cannot be cloned and gives no access
 /// to the bucket inside.

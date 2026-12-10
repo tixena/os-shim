@@ -1,4 +1,93 @@
-//! A folder of Google Drive as a `Bucket`, over Drive's HTTP API.
+//! One folder of Google Drive as a `Bucket`, over Drive's HTTP API through `reqwest`.
+//!
+//! Available with the `gdrive` feature, which builds with Rust 1.89.
+//!
+//! # What it is
+//!
+//! [`GoogleDriveBucket`] treats one Drive folder, given by its id (the last part of the folder's
+//! address in a browser), as the bucket: `/` is that folder, and every other path is below it.
+//! The folder must exist; there is no `ensure`. `BlockingBucket` wraps it for synchronous code.
+//!
+//! # Credentials
+//!
+//! [`GoogleDriveCredential`] is one of two things:
+//!
+//! - `RefreshToken`: a person's refresh token and the OAuth client it was given to. The sign-in
+//!   in a browser that produces a refresh token is the program's own step.
+//! - `ServiceAccountKey`: the text of a service account's JSON key file. A service account has
+//!   no storage quota and cannot own files, so its folder must be in a shared drive, shared with
+//!   the account's email address; there it needs the Manager role to remove a file for good.
+//!
+//! The bucket gets its access tokens from Google by itself and asks for the permission
+//! `https://www.googleapis.com/auth/drive`. `Debug` prints the secrets as `<redacted>`.
+//!
+//! # Example
+//!
+//! ```no_run
+//! use os_shim::bucket::google_drive::{GoogleDriveBucket, GoogleDriveConfig, GoogleDriveCredential};
+//! use os_shim::bucket::{Bucket as _, Condition};
+//! use std::path::Path;
+//!
+//! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
+//! let credential = GoogleDriveCredential::ServiceAccountKey(std::fs::read_to_string("key.json")?);
+//! let config = GoogleDriveConfig::new(std::env::var("DRIVE_FOLDER_ID")?, credential);
+//! let bucket = GoogleDriveBucket::new(config);
+//! bucket.create_folder(Path::new("/reports")).await?;
+//! let token = bucket.put(Path::new("/reports/q3.pdf"), b"%PDF-1.7", &Condition::Absent).await?;
+//! assert_eq!(bucket.get(Path::new("/reports/q3.pdf")).await?.1, token);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # What a call sends and costs
+//!
+//! Drive finds a child by name only through a listing, so a call first sends one listing per
+//! name of its path and keeps no ids between calls. Google prices a listing at 100 quota units,
+//! a read of one item at 5, a create, update, delete or copy at 50 and a download at 200; one
+//! credential has 325,000 units a minute and a project 1,000,000. With `n` the number of names
+//! in the path (2 for `/reports/q3.pdf`):
+//!
+//! | Call | Requests | Quota units |
+//! | --- | --- | --- |
+//! | `head` | `n` listings; none for `/` | `100n` |
+//! | `get`, `get_range`, `read_stream` | `n` listings, then one download | `100n + 200` |
+//! | `put`, up to 5,000,000 bytes | `n` listings, then one upload | `100n + 50` |
+//! | `put` above that; `write_stream` above 8 MiB | `n` listings, one request that opens an upload session, then the bytes: one request for `put`, one per 8 MiB for a stream | Google publishes no price for the session requests |
+//! | `delete` | `n` listings, then one delete; no delete when nothing is there | `100n + 50` |
+//! | `list`, direct children | `n` listings for the folder, then one per 1,000 entries | `100n + 100` a page |
+//! | `list`, everything below | as above, plus one listing per folder below | 100 a folder |
+//! | `create_folder` | one listing per level down to the first missing one, then one create per missing level | 100 a listing, 50 a create |
+//! | `remove_folder` | `n` listings, one delete | `100n + 50` |
+//! | `rename`, `copy` | the listings of both paths, one request, and one delete when something was at the destination | `100(n + m) + 50`, or `+ 100` |
+//! | `reachable` | one read of the root folder | 5 |
+//!
+//! A stream holds one piece: a read is one download, and a write above 8 MiB is sent in pieces of
+//! 8 MiB. `rename` is one request, for a file or for a folder with everything in it; the item
+//! keeps its revision token and gets a new modification time.
+//!
+//! # Things that bite
+//!
+//! - A call walks its path: one listing per name, at 100 quota units each, and no id kept.
+//! - A condition is two steps. Drive has no conditional request, so a put or a delete under a
+//!   condition reads the file's revision id and then writes. Two callers at once can both pass,
+//!   and `guarantees()` holds none of `ConditionalWriteInOneStep`, `CreateOnlyWriteInOneStep`
+//!   and `ConditionalDeleteInOneStep`.
+//! - Two files can share a name. When a folder holds several entries of one name, the oldest is
+//!   the entry and the others are not seen. Two puts under `Condition::Absent` at once can leave
+//!   such a pair.
+//! - Documents made in Google's own editors (Docs, Sheets, Slides, Forms and the like),
+//!   shortcuts, items in the trash and items whose name holds a `/` are not listed and no path
+//!   reaches them. Every uploaded file, of any type, is a file.
+//! - A removal is for good: nothing goes to the Drive trash. `remove_folder` removes everything
+//!   below the folder, the items the bucket does not show included.
+//! - The bucket needs a tokio runtime with its IO and time drivers on; `BlockingBucket` builds
+//!   one.
+//! - An upload session left by a writer that was dropped is dropped by Google after one week.
+//! - `with_max_attempts` repeats a request Google asks to be sent again. A create repeated after
+//!   Drive applied it, with its answer lost, leaves a second file of the same name and bytes,
+//!   which the older one hides.
+//! - An answer body the bucket cannot decode fails with `ErrorKind::Other`, and a piece of an
+//!   upload that Drive reports it stored none of fails the stream with `ErrorKind::Other`.
 
 mod streams;
 
