@@ -71,7 +71,7 @@ tokio = { version = "1.51.6", features = ["rt", "macros", "test-util"] }
 
 [features]
 default = []
-gdrive = ["dep:tokio", "dep:reqwest", "dep:serde", "dep:serde_json", "dep:aws-lc-rs", "dep:rustls-pki-types", "dep:base64"]
+gdrive = ["dep:tokio", "tokio/time", "dep:reqwest", "dep:serde", "dep:serde_json", "dep:aws-lc-rs", "dep:rustls-pki-types", "dep:base64"]
 minio = ["dep:tokio", "dep:aws-sdk-s3"]
 process = ["libc"]
 s3 = ["dep:tokio", "dep:aws-sdk-s3"]

@@ -4,7 +4,8 @@ use super::paths::lexical;
 use super::{Bucket, Condition, Depth, Guarantee, Guarantees, RevisionToken};
 use crate::error::{ErrorKind, Result, StorageError};
 use crate::{BoxFuture, FileMetadata, WalkEntry};
-use aws_lc_rs::rand::SystemRandom;
+use alloc::sync::Arc;
+use aws_lc_rs::rand::{SystemRandom, fill};
 use aws_lc_rs::signature::{RSA_PKCS1_SHA256, RsaKeyPair};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -18,6 +19,10 @@ use serde_json::json;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::time::sleep;
+
+/// The longest whole-second wait before a repeat.
+const LONGEST_WAIT_SECONDS: u64 = 32;
 
 /// The MIME type of a Drive folder.
 const FOLDER: &str = "application/vnd.google-apps.folder";
@@ -84,6 +89,8 @@ impl fmt::Debug for GoogleDriveCredential {
 #[non_exhaustive]
 pub struct GoogleDriveConfig {
     pub credential: GoogleDriveCredential,
+    /// How many times the bucket sends a request, at least once.
+    pub max_attempts: u32,
     /// The id of the folder that is `/`: the last part of the folder's address in a browser.
     pub root_folder_id: String,
 }
@@ -95,10 +102,28 @@ impl GoogleDriveConfig {
     pub const fn new(root_folder_id: String, credential: GoogleDriveCredential) -> Self {
         Self {
             credential,
+            max_attempts: 1,
             root_folder_id,
         }
     }
+
+    /// The same configuration with each request sent up to `attempts` times. No answer, a rate
+    /// limit answer (403 `rateLimitExceeded` or `userRateLimitExceeded`, 429) and 500, 502, 503
+    /// and 504 repeat, after a wait that doubles from 1 second to 32 plus a random time below
+    /// 1 second; `0` and `1` send each request once.
+    ///
+    /// A create repeated after Drive applied it, with its answer lost, leaves a second file of
+    /// the same name and bytes, which the older one hides.
+    #[inline]
+    #[must_use]
+    pub const fn with_max_attempts(mut self, attempts: u32) -> Self {
+        self.max_attempts = attempts;
+        self
+    }
 }
+
+/// A wait of the given length; the bucket awaits it before it sends a request again.
+type Wait = Arc<dyn Fn(Duration) -> BoxFuture<'static, ()> + Send + Sync>;
 
 /// One folder of Google Drive as a bucket.
 ///
@@ -122,6 +147,8 @@ pub struct GoogleDriveBucket {
     token: Mutex<Option<String>>,
     /// Where tokens come from: `https://oauth2.googleapis.com/token`, or a test's server.
     token_endpoint: String,
+    /// The wait before a repeat: `tokio::time::sleep` outside tests.
+    wait: Wait,
 }
 
 /// What a service account's key file holds that the login needs.
@@ -278,13 +305,14 @@ impl GoogleDriveBucket {
     }
 
     /// A bucket that sends its requests to other addresses, for tests.
-    fn at(config: GoogleDriveConfig, api: String, token_endpoint: String) -> Self {
+    fn at(config: GoogleDriveConfig, api: String, token_endpoint: String, wait: Wait) -> Self {
         Self {
             api,
             client: Client::new(),
             config,
             token: Mutex::new(None),
             token_endpoint,
+            wait,
         }
     }
 
@@ -478,21 +506,26 @@ impl GoogleDriveBucket {
             .min(size.saturating_sub(1));
         let url = format!("{}/drive/v3/files/{}", self.api, found.id);
         let answer = self
-            .send_raw(|client| {
-                client
-                    .get(&url)
-                    .query(&[("alt", "media"), ("supportsAllDrives", "true")])
-                    .header("Range", format!("bytes={offset}-{last}"))
+            .repeated(|| async {
+                let sent = self
+                    .send_raw(|client| {
+                        client
+                            .get(&url)
+                            .query(&[("alt", "media"), ("supportsAllDrives", "true")])
+                            .header("Range", format!("bytes={offset}-{last}"))
+                    })
+                    .await?;
+                if sent.status().as_u16() == 416 {
+                    Ok(sent)
+                } else {
+                    Self::finish(sent).await
+                }
             })
             .await?;
         if answer.status().as_u16() == 416 {
             return Ok(Vec::new());
         }
-        let bytes = Self::finish(answer)
-            .await?
-            .bytes()
-            .await
-            .map_err(request_failed)?;
+        let bytes = answer.bytes().await.map_err(request_failed)?;
         Ok(bytes.to_vec())
     }
 
@@ -551,6 +584,7 @@ impl GoogleDriveBucket {
             config,
             "https://www.googleapis.com".to_owned(),
             TOKEN_AUDIENCE.to_owned(),
+            Arc::new(|duration| Box::pin(sleep(duration))),
         )
     }
 
@@ -594,6 +628,25 @@ impl GoogleDriveBucket {
         token_of(&stored)
     }
 
+    /// Run `attempt` until it succeeds, fails with something other than `Unavailable`, or has run
+    /// `max_attempts` times, waiting before each repeat.
+    async fn repeated<T, Fut>(&self, attempt: impl Fn() -> Fut + Send + Sync) -> Result<T>
+    where
+        Fut: Future<Output = Result<T>> + Send,
+    {
+        let attempts = self.config.max_attempts.max(1);
+        let mut sent = 1_u32;
+        loop {
+            match attempt().await {
+                Err(error) if error.kind() == ErrorKind::Unavailable && sent < attempts => {
+                    (self.wait)(backoff(sent)).await;
+                    sent = sent.saturating_add(1);
+                }
+                outcome => return outcome,
+            }
+        }
+    }
+
     /// Walk `names` from the root folder, one listing per level.
     async fn resolve(&self, names: &[String]) -> Result<Found> {
         let mut current = DriveFile::root(self.config.root_folder_id.clone());
@@ -614,14 +667,21 @@ impl GoogleDriveBucket {
         Ok(Found::Entry(current))
     }
 
-    /// Send the request `build` makes, with a token, and turn a failure into its error.
-    async fn send(&self, build: impl Fn(&Client) -> RequestBuilder) -> Result<Response> {
-        let answer = self.send_raw(build).await?;
-        Self::finish(answer).await
+    /// Send the request `build` makes, with a token, and turn a failure into its error; a repeat
+    /// sends it again.
+    async fn send(
+        &self,
+        build: impl Fn(&Client) -> RequestBuilder + Send + Sync,
+    ) -> Result<Response> {
+        self.repeated(|| async { Self::finish(self.send_raw(&build).await?).await })
+            .await
     }
 
     /// Send the request `build` makes, with a token; a 401 gets one new token and one more send.
-    async fn send_raw(&self, build: impl Fn(&Client) -> RequestBuilder) -> Result<Response> {
+    async fn send_raw(
+        &self,
+        build: impl Fn(&Client) -> RequestBuilder + Send + Sync,
+    ) -> Result<Response> {
         let token = self.current_token().await?;
         let first = build(&self.client)
             .bearer_auth(&token)
@@ -723,18 +783,19 @@ impl GoogleDriveBucket {
             })?
             .to_owned();
         let answer = self
-            .client
-            .put(location)
-            .header("Content-Type", "application/octet-stream")
-            .body(bytes.to_vec())
-            .send()
-            .await
-            .map_err(request_failed)?;
-        Self::finish(answer)
-            .await?
-            .json()
-            .await
-            .map_err(request_failed)
+            .repeated(|| async {
+                let sent = self
+                    .client
+                    .put(&location)
+                    .header("Content-Type", "application/octet-stream")
+                    .body(bytes.to_vec())
+                    .send()
+                    .await
+                    .map_err(request_failed)?;
+                Self::finish(sent).await
+            })
+            .await?;
+        answer.json().await.map_err(request_failed)
     }
 }
 
@@ -848,6 +909,29 @@ fn classify(status: u16, body: &[u8]) -> StorageError {
         },
     );
     StorageError::new(kind, message)
+}
+
+/// The wait before repeat number `repeat`, the first being 1: a whole number of seconds that
+/// doubles from 1 to 32, plus a random time below 1 second.
+fn backoff(repeat: u32) -> Duration {
+    let seconds = 1_u64
+        .checked_shl(repeat.saturating_sub(1))
+        .map_or(LONGEST_WAIT_SECONDS, |doubled| {
+            doubled.min(LONGEST_WAIT_SECONDS)
+        });
+    let mut noise = [0_u8; 4];
+    let millis = if fill(&mut noise).is_ok() {
+        noise
+            .iter()
+            .fold(0_u64, |total, byte| {
+                total.saturating_mul(256).saturating_add(u64::from(*byte))
+            })
+            .checked_rem(1000)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    Duration::from_secs(seconds).saturating_add(Duration::from_millis(millis))
 }
 
 /// What `Debug` prints in place of `secret`.
