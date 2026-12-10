@@ -35,7 +35,7 @@
 //! | Files in another bucket | [`RealSystem::with_bucket`](real::RealSystem::with_bucket) | [`MemorySystem::with_bucket`](mock::MemorySystem::with_bucket) | none |
 //! | Is a process alive | `kill(pid, 0)` on Unix | `MemorySystem::with_pid` | `process` |
 //! | Zip a tree, unzip into a system | async `to_zip_*` methods, the `archive` module | `MemorySystem::from_zip_reader`, `MemorySystem::from_zip_stream` | `zip` |
-//! | Files and folders in a bucket with conditional writes | `MinioBucket` (`MinIO`, `RustFS`), `S3Bucket` (AWS) in the `bucket` module | `MemoryBucket`, plus `BlockingBucket` for sync code | `minio` or `s3` for the clients |
+//! | Files and folders in a bucket with conditional writes | `MinioBucket` (`MinIO`, `RustFS`), `S3Bucket` (AWS), `GoogleDriveBucket` (a Google Drive folder) in the `bucket` module | `MemoryBucket`, plus `BlockingBucket` for sync code | `minio`, `s3` or `gdrive` for the clients |
 //!
 //! # What `System` offers
 //!
@@ -476,6 +476,8 @@
 //!   other S3-compatible servers, plus `MemoryBucket` and `BlockingBucket`.
 //! - `s3`: adds the `bucket` module with `S3Bucket`, for AWS S3, plus
 //!   `MemoryBucket` and `BlockingBucket`.
+//! - `gdrive`: adds `bucket::google_drive` with `GoogleDriveBucket`, for one folder of
+//!   Google Drive, plus `BlockingBucket`. Builds with Rust 1.89.
 //!
 //! # Modules
 //!
