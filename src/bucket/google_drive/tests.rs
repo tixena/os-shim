@@ -1,6 +1,6 @@
 //! Tests of the Google Drive bucket, against a server inside each test.
 
-use super::{GoogleDriveBucket, GoogleDriveConfig, GoogleDriveCredential};
+use super::{GoogleDriveBucket, GoogleDriveConfig, GoogleDriveCredential, Wait, backoff};
 use crate::bucket::{BlockingBucket, Bucket, Condition, Depth, Guarantee, RevisionToken};
 use crate::error::{ErrorKind, StorageError};
 use alloc::collections::VecDeque;
@@ -11,6 +11,7 @@ use aws_lc_rs::signature::{KeyPair as _, RSA_PKCS1_2048_8192_SHA256, UnparsedPub
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use core::error::Error as _;
+use core::future::ready;
 use core::iter;
 use core::slice;
 use core::str::from_utf8;
@@ -89,6 +90,8 @@ struct Fixture {
     bucket: GoogleDriveBucket,
     /// What the server received.
     log: Arc<Mutex<Vec<Seen>>>,
+    /// The waits the bucket made before repeats.
+    waited: Arc<Mutex<Vec<Duration>>>,
 }
 
 impl Fixture {
@@ -129,6 +132,9 @@ fn handle(stream: TcpStream, pending: &Mutex<VecDeque<Vec<u8>>>, log: &Mutex<Vec
         log.lock().unwrap().push(seen);
         let next = pending.lock().unwrap().pop_front();
         let Some(answer) = next else { return };
+        if answer.is_empty() {
+            return;
+        }
         if writer.write_all(&answer).is_err() {
             return;
         }
@@ -260,12 +266,46 @@ fn refresh_credential() -> GoogleDriveCredential {
     }
 }
 
+/// A wait that ends at once and records its length, and the list it records to.
+fn recording_wait() -> (Wait, Arc<Mutex<Vec<Duration>>>) {
+    let waited = Arc::new(Mutex::new(Vec::new()));
+    let record = Arc::clone(&waited);
+    let wait: Wait = Arc::new(move |duration| {
+        record.lock().unwrap().push(duration);
+        Box::pin(ready(()))
+    });
+    (wait, waited)
+}
+
+/// A bucket with `credential` that sends a request up to `attempts` times, over a server that
+/// gives `answers`.
+fn start_with_attempts(
+    credential: GoogleDriveCredential,
+    attempts: u32,
+    answers: Vec<Vec<u8>>,
+) -> Fixture {
+    let (address, log) = serve(answers);
+    let config = GoogleDriveConfig::new(ROOT.to_owned(), credential).with_max_attempts(attempts);
+    let (wait, waited) = recording_wait();
+    let bucket = GoogleDriveBucket::at(config, address.clone(), format!("{address}/token"), wait);
+    Fixture {
+        bucket,
+        log,
+        waited,
+    }
+}
+
 /// A bucket with `credential`, over a server that gives `answers`.
 fn start_with(credential: GoogleDriveCredential, answers: Vec<Vec<u8>>) -> Fixture {
-    let (address, log) = serve(answers);
-    let config = GoogleDriveConfig::new(ROOT.to_owned(), credential);
-    let bucket = GoogleDriveBucket::at(config, address.clone(), format!("{address}/token"));
-    Fixture { bucket, log }
+    start_with_attempts(credential, 1, answers)
+}
+
+/// A bucket that sends a request up to `attempts` times, over a server that gives the token, then
+/// `answers`.
+fn start_attempts(attempts: u32, answers: Vec<Vec<u8>>) -> Fixture {
+    let mut all = vec![token_answer()];
+    all.extend(answers);
+    start_with_attempts(refresh_credential(), attempts, all)
 }
 
 /// A bucket over a server that gives the token, then `answers`.
@@ -351,7 +391,8 @@ fn failed<T>(result: Result<T, StorageError>) -> StorageError {
 async fn new_sends_nothing() {
     let (address, log) = serve(vec![]);
     let config = GoogleDriveConfig::new(ROOT.to_owned(), refresh_credential());
-    let _bucket = GoogleDriveBucket::at(config, address.clone(), format!("{address}/token"));
+    let (wait, _waited) = recording_wait();
+    let _bucket = GoogleDriveBucket::at(config, address.clone(), format!("{address}/token"), wait);
     assert!(log.lock().unwrap().is_empty());
 }
 
@@ -1422,7 +1463,8 @@ async fn nothing_listening_is_unavailable_without_a_repeated_cause_or_an_address
     };
     let (address, _log) = serve(vec![token_answer()]);
     let config = GoogleDriveConfig::new(ROOT.to_owned(), refresh_credential());
-    let bucket = GoogleDriveBucket::at(config, dead.clone(), format!("{address}/token"));
+    let (wait, _waited) = recording_wait();
+    let bucket = GoogleDriveBucket::at(config, dead.clone(), format!("{address}/token"), wait);
     let error = failed(bucket.head(Path::new("/a.txt")).await);
     assert_eq!(error.kind(), ErrorKind::Unavailable);
     let message = error.to_string();
@@ -1508,4 +1550,272 @@ fn the_time_parser_pins_google_s_form() {
     assert_eq!(parse_time("1969-12-31T23:59:59Z"), None);
     assert_eq!(parse_time("2026-13-10T15:38:56Z"), None);
     assert_eq!(parse_time("2026-12-10 15:38:56Z"), None);
+}
+
+/// The answers of a listing of a file `a.txt`, then its download answered by `download`.
+fn download_of_a(download: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let mut answers = vec![listing(&[file("id-1", "a.txt", 3, "rev-1")])];
+    answers.extend(download);
+    answers
+}
+
+/// How many requests of `fixture` are downloads.
+fn downloads(fixture: &Fixture) -> usize {
+    fixture
+        .requests()
+        .iter()
+        .filter(|seen| seen.param("alt") == Some("media"))
+        .count()
+}
+
+/// The whole seconds of each wait of `fixture`.
+fn waited_seconds(fixture: &Fixture) -> Vec<u64> {
+    fixture
+        .waited
+        .lock()
+        .unwrap()
+        .iter()
+        .map(Duration::as_secs)
+        .collect()
+}
+
+#[test]
+fn with_max_attempts_sets_the_field_and_debug_prints_it() {
+    let default = GoogleDriveConfig::new(ROOT.to_owned(), refresh_credential());
+    assert_eq!(default.max_attempts, 1);
+    let config = default.with_max_attempts(3);
+    assert_eq!(config.max_attempts, 3);
+    assert!(format!("{config:?}").contains("max_attempts: 3"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn get_repeats_a_503_until_it_is_answered() {
+    let fixture = start_attempts(
+        3,
+        download_of_a(vec![
+            failure("503 Service Unavailable", "{}"),
+            failure("503 Service Unavailable", "{}"),
+            reply("200 OK", &[], b"abc"),
+        ]),
+    );
+    let (bytes, _token) = fixture.bucket.get(Path::new("/a.txt")).await.unwrap();
+    assert_eq!(bytes, b"abc");
+    assert_eq!(downloads(&fixture), 3);
+    assert_eq!(waited_seconds(&fixture), [1, 2]);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn get_stops_at_max_attempts_and_is_unavailable() {
+    let fixture = start_attempts(
+        3,
+        download_of_a(vec![
+            failure("503 Service Unavailable", "{}"),
+            failure("503 Service Unavailable", "{}"),
+            failure("503 Service Unavailable", "{}"),
+            reply("200 OK", &[], b"abc"),
+        ]),
+    );
+    let error = failed(fixture.bucket.get(Path::new("/a.txt")).await);
+    assert_eq!(error.kind(), ErrorKind::Unavailable);
+    assert_eq!(downloads(&fixture), 3);
+    assert_eq!(waited_seconds(&fixture), [1, 2]);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn zero_attempts_and_the_default_send_a_request_once() {
+    for attempts in [0, 1] {
+        let fixture = start_attempts(
+            attempts,
+            download_of_a(vec![
+                failure("503 Service Unavailable", "{}"),
+                reply("200 OK", &[], b"abc"),
+            ]),
+        );
+        let error = failed(fixture.bucket.get(Path::new("/a.txt")).await);
+        assert_eq!(error.kind(), ErrorKind::Unavailable, "{attempts}");
+        assert_eq!(downloads(&fixture), 1, "{attempts}");
+        assert!(fixture.waited.lock().unwrap().is_empty(), "{attempts}");
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn each_answer_that_repeats_is_repeated() {
+    let rate = |reason: &str| {
+        (
+            "403 Forbidden",
+            format!("{{\"error\":{{\"errors\":[{{\"reason\":\"{reason}\"}}],\"message\":\"m\"}}}}"),
+        )
+    };
+    let cases = [
+        rate("rateLimitExceeded"),
+        rate("userRateLimitExceeded"),
+        ("429 Too Many Requests", "{}".to_owned()),
+        ("500 Internal Server Error", "{}".to_owned()),
+        ("502 Bad Gateway", "{}".to_owned()),
+        ("503 Service Unavailable", "{}".to_owned()),
+        ("504 Gateway Timeout", "{}".to_owned()),
+    ];
+    for (status, body) in cases {
+        let fixture = start_attempts(
+            2,
+            download_of_a(vec![failure(status, &body), reply("200 OK", &[], b"abc")]),
+        );
+        let (bytes, _token) = fixture.bucket.get(Path::new("/a.txt")).await.unwrap();
+        assert_eq!(bytes, b"abc", "{status} {body}");
+        assert_eq!(downloads(&fixture), 2, "{status} {body}");
+        assert_eq!(waited_seconds(&fixture), [1], "{status} {body}");
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn no_answer_is_repeated() {
+    let fixture = start_attempts(
+        2,
+        download_of_a(vec![Vec::new(), reply("200 OK", &[], b"abc")]),
+    );
+    let (bytes, _token) = fixture.bucket.get(Path::new("/a.txt")).await.unwrap();
+    assert_eq!(bytes, b"abc");
+    assert_eq!(downloads(&fixture), 2);
+    assert_eq!(waited_seconds(&fixture), [1]);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_refusal_is_not_repeated() {
+    let permission =
+        r#"{"error":{"errors":[{"reason":"insufficientFilePermissions"}],"message":"m"}}"#;
+    let cases = [
+        ("403 Forbidden", permission, ErrorKind::PermissionDenied),
+        ("404 Not Found", "{}", ErrorKind::NotFound),
+        ("400 Bad Request", "{}", ErrorKind::Other),
+    ];
+    for (status, body, kind) in cases {
+        let fixture = start_attempts(
+            3,
+            download_of_a(vec![failure(status, body), reply("200 OK", &[], b"abc")]),
+        );
+        let error = failed(fixture.bucket.get(Path::new("/a.txt")).await);
+        assert_eq!(error.kind(), kind, "{status}");
+        assert_eq!(downloads(&fixture), 1, "{status}");
+        assert!(fixture.waited.lock().unwrap().is_empty(), "{status}");
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_waits_double_to_thirty_two_seconds_with_a_part_below_one_second() {
+    let mut downloads_answered = vec![failure("503 Service Unavailable", "{}"); 7];
+    downloads_answered.push(reply("200 OK", &[], b"abc"));
+    let fixture = start_attempts(8, download_of_a(downloads_answered));
+    fixture.bucket.get(Path::new("/a.txt")).await.unwrap();
+    let waits = fixture.waited.lock().unwrap().clone();
+    assert_eq!(waits.len(), 7);
+    for (wait, seconds) in waits.iter().zip([1_u64, 2, 4, 8, 16, 32, 32]) {
+        assert_eq!(wait.as_secs(), seconds);
+        assert!(wait.subsec_millis() < 1000);
+    }
+}
+
+#[test]
+fn backoff_stays_at_thirty_two_seconds_for_any_repeat() {
+    for repeat in [0, 1, 6, 7, 64, 65, u32::MAX] {
+        let wait = backoff(repeat);
+        let expected = if repeat <= 1 {
+            1
+        } else {
+            1_u64 << repeat.min(6).saturating_sub(1)
+        };
+        assert_eq!(wait.as_secs(), expected, "{repeat}");
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_token_request_answered_503_is_repeated_and_a_refusal_is_not() {
+    let fixture = start_with_attempts(
+        refresh_credential(),
+        2,
+        vec![
+            failure("503 Service Unavailable", "{}"),
+            token_answer(),
+            listing(&[file("id-1", "a.txt", 3, "rev-1")]),
+        ],
+    );
+    fixture.bucket.head(Path::new("/a.txt")).await.unwrap();
+    assert_eq!(
+        fixture.targets(),
+        ["POST /token", "POST /token", "GET /drive/v3/files"]
+    );
+    assert_eq!(waited_seconds(&fixture), [1]);
+
+    let refused = start_with_attempts(
+        refresh_credential(),
+        2,
+        vec![
+            failure("400 Bad Request", r#"{"error":"invalid_grant"}"#),
+            token_answer(),
+        ],
+    );
+    let error = failed(refused.bucket.head(Path::new("/a.txt")).await);
+    assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+    assert_eq!(refused.targets(), ["POST /token"]);
+    assert!(refused.waited.lock().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_401_renewal_does_not_use_up_an_attempt() {
+    let fixture = start(vec![
+        failure("401 Unauthorized", "{}"),
+        ok(&json!({"access_token": "tok-2"})),
+        listing(&[file("id-1", "a.txt", 3, "rev-1")]),
+    ]);
+    fixture.bucket.head(Path::new("/a.txt")).await.unwrap();
+    assert_eq!(fixture.requests().len(), 4);
+    assert!(fixture.waited.lock().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_session_put_answered_503_is_sent_again_with_the_same_body() {
+    let bytes = vec![b'x'; 5_000_001];
+    let (address, log) = serve(vec![
+        failure("503 Service Unavailable", "{}"),
+        ok(&file("id-2", "big.bin", 5_000_001, "rev-9")),
+    ]);
+    let session = format!("{address}/session/abc");
+    let fixture = start_with_attempts(
+        refresh_credential(),
+        2,
+        vec![
+            token_answer(),
+            listing(&[]),
+            reply("200 OK", &[("Location", &session)], b""),
+        ],
+    );
+    let token = fixture
+        .bucket
+        .put(Path::new("/big.bin"), &bytes, &Condition::None)
+        .await
+        .unwrap();
+    assert_eq!(token.as_str(), "rev-9");
+    let sent = log.lock().unwrap().clone();
+    assert_eq!(sent.len(), 2);
+    assert!(sent.iter().all(|seen| seen.target() == "PUT /session/abc"));
+    assert!(sent.iter().all(|seen| seen.body == bytes));
+    let opened = fixture
+        .requests()
+        .iter()
+        .filter(|seen| seen.target() == "POST /upload/drive/v3/files")
+        .count();
+    assert_eq!(opened, 1);
+    assert_eq!(waited_seconds(&fixture), [1]);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_token_endpoint_answering_503_every_time_gets_max_attempts_requests() {
+    let fixture = start_with_attempts(
+        refresh_credential(),
+        3,
+        vec![failure("503 Service Unavailable", "{}"); 9],
+    );
+    let error = failed(fixture.bucket.head(Path::new("/a.txt")).await);
+    assert_eq!(error.kind(), ErrorKind::Unavailable);
+    assert_eq!(fixture.targets(), ["POST /token"; 3]);
+    assert_eq!(waited_seconds(&fixture), [1, 2]);
 }
