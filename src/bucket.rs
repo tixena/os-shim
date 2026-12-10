@@ -2272,7 +2272,7 @@ mod dyn_tests;
 )]
 mod tests;
 
-#[cfg(any(minio_tests, s3_tests))]
+#[cfg(any(google_drive_tests, minio_tests, s3_tests))]
 #[cfg(test)]
 #[expect(
     clippy::unwrap_used,

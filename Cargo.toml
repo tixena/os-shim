@@ -101,4 +101,5 @@ print_stderr = "allow"
 # `slow_tests` gates the opt-in expensive tests; `just test-slow` sets it.
 # `minio_tests` gates the tests against a MinIO-compatible server; `just test-minio` sets it.
 # `s3_tests` gates the tests against an AWS bucket; `just test-s3` sets it.
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(slow_tests)", "cfg(minio_tests)", "cfg(s3_tests)"] }
+# `google_drive_tests` gates the tests against a Google Drive folder; `just test-google-drive` sets it.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(slow_tests)", "cfg(minio_tests)", "cfg(s3_tests)", "cfg(google_drive_tests)"] }

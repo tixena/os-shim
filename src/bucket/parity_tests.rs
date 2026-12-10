@@ -1,34 +1,41 @@
 //! Parity of `MemoryBucket` with a real server: each sequence runs against both
 //! and the two transcripts must be equal. `minio_tests` runs them against a
-//! MinIO-compatible server, `s3_tests` against an AWS bucket.
+//! MinIO-compatible server, `s3_tests` against an AWS bucket, `google_drive_tests`
+//! against a Google Drive folder.
 
+#[cfg(google_drive_tests)]
+use super::google_drive::{GoogleDriveBucket, GoogleDriveConfig, GoogleDriveCredential};
 use super::{BlockingBucket, Bucket, Condition, Depth, MemoryBucket, RevisionToken};
 #[cfg(minio_tests)]
 use super::{MinioBucket, MinioConfig};
 #[cfg(s3_tests)]
 use super::{S3Bucket, S3Config};
 use crate::error::Result;
-#[cfg(minio_tests)]
+#[cfg(any(google_drive_tests, minio_tests))]
 use crate::error::{ErrorKind, StorageError};
 use crate::{FileMetadata, WalkEntry};
 #[cfg(any(minio_tests, s3_tests))]
 use aws_sdk_s3::primitives::ByteStream;
 #[cfg(s3_tests)]
 use aws_sdk_s3::types::BucketLocationConstraint;
+#[cfg(any(minio_tests, s3_tests))]
 use aws_sdk_s3::{
     Client, Config,
     config::{BehaviorVersion, Credentials, Region, retry::RetryConfig},
     error::SdkError,
 };
+#[cfg(any(minio_tests, s3_tests))]
 use core::result;
-#[cfg(minio_tests)]
+#[cfg(any(google_drive_tests, minio_tests))]
 use futures_util::{AsyncReadExt as _, AsyncWriteExt as _};
 use std::env;
+#[cfg(google_drive_tests)]
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
-#[cfg(minio_tests)]
+#[cfg(any(google_drive_tests, minio_tests))]
 use std::sync::OnceLock;
-#[cfg(minio_tests)]
+#[cfg(any(google_drive_tests, minio_tests))]
 use std::thread;
 use tokio::runtime::{Builder, Runtime};
 
@@ -660,6 +667,7 @@ where
     ]
 }
 
+#[cfg(any(minio_tests, s3_tests))]
 /// The status an SDK answer carried, or `accepted` when it succeeded.
 fn status<T, E>(answer: &result::Result<T, SdkError<E>>) -> String {
     match answer.as_ref() {
@@ -951,7 +959,7 @@ async fn empty_folder(name: &str) -> (MinioBucket, PathBuf) {
 }
 
 /// The bytes of `reader`, read to its end through a small buffer.
-#[cfg(minio_tests)]
+#[cfg(any(google_drive_tests, minio_tests))]
 async fn drain(reader: &mut (dyn futures_io::AsyncRead + Send + Unpin + '_)) -> Vec<u8> {
     let mut bytes = Vec::new();
     let mut buffer = vec![0_u8; 64 * 1024];
@@ -1332,7 +1340,7 @@ fn aws_client_in(region: &str) -> Client {
 }
 
 /// A key prefix no other run or sequence shares.
-#[cfg(any(minio_tests, s3_tests))]
+#[cfg(any(google_drive_tests, minio_tests, s3_tests))]
 fn run_prefix(name: &str) -> String {
     format!("/os-shim-tests/{}-{name}", process::id())
 }
@@ -1649,6 +1657,434 @@ fn observe_a_put_with_the_tag_stripped_of_its_quotes_on_aws() {
     remove_prefix(&bucket, &prefix);
 }
 
+/// The Drive folder and the credential the environment names; each request sent up to five times.
+#[cfg(google_drive_tests)]
+fn drive_config() -> GoogleDriveConfig {
+    let credential = env::var("OS_SHIM_GOOGLE_DRIVE_SERVICE_ACCOUNT_KEY_FILE").map_or_else(
+        |_| GoogleDriveCredential::RefreshToken {
+            client_id: env::var("OS_SHIM_GOOGLE_DRIVE_CLIENT_ID").unwrap(),
+            client_secret: env::var("OS_SHIM_GOOGLE_DRIVE_CLIENT_SECRET").unwrap(),
+            refresh_token: env::var("OS_SHIM_GOOGLE_DRIVE_REFRESH_TOKEN").unwrap(),
+        },
+        |file| GoogleDriveCredential::ServiceAccountKey(fs::read_to_string(file).unwrap()),
+    );
+    GoogleDriveConfig::new(
+        env::var("OS_SHIM_GOOGLE_DRIVE_ROOT_FOLDER_ID").unwrap(),
+        credential,
+    )
+    .with_max_attempts(5)
+}
+
+/// The configuration of a Drive folder that holds `/os-shim-tests`, made once per test binary on
+/// a thread of its own: two sequences that both found it missing would each create one.
+#[cfg(google_drive_tests)]
+fn drive_ready_config() -> GoogleDriveConfig {
+    static CREATED: OnceLock<()> = OnceLock::new();
+    let config = drive_config();
+    CREATED.get_or_init(|| {
+        thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    runtime()
+                        .block_on(
+                            GoogleDriveBucket::new(config.clone())
+                                .create_folder(Path::new("/os-shim-tests")),
+                        )
+                        .unwrap();
+                })
+                .join()
+                .unwrap();
+        });
+    });
+    config
+}
+
+/// The Drive side of a parity test.
+#[cfg(google_drive_tests)]
+fn drive() -> BlockingBucket<GoogleDriveBucket> {
+    BlockingBucket::new(GoogleDriveBucket::new(drive_ready_config())).unwrap()
+}
+
+/// The transcript of `sequence` on Google Drive in a folder of its own, removed before this returns.
+#[cfg(google_drive_tests)]
+fn drive_transcript(
+    name: &str,
+    sequence: impl Fn(&BlockingBucket<GoogleDriveBucket>, &str) -> Vec<String>,
+) -> Vec<String> {
+    let bucket = drive();
+    let prefix = run_prefix(name);
+    let transcript = sequence(&bucket, &prefix);
+    drop(bucket.remove_folder(Path::new(&prefix)));
+    transcript
+}
+
+#[cfg(google_drive_tests)]
+#[test]
+fn put_and_get_agrees_with_google_drive() {
+    assert_agree(
+        "put and get",
+        &put_and_get(&memory(), "/a"),
+        &drive_transcript("put-and-get", put_and_get),
+    );
+}
+
+#[cfg(google_drive_tests)]
+#[test]
+fn head_after_put_agrees_with_google_drive() {
+    assert_agree(
+        "head after put",
+        &head_after_put(&memory(), "/a"),
+        &drive_transcript("head-after-put", head_after_put),
+    );
+}
+
+#[cfg(google_drive_tests)]
+#[test]
+fn conditional_writes_agrees_with_google_drive() {
+    assert_agree(
+        "conditional writes",
+        &conditional_writes(&memory(), "/a"),
+        &drive_transcript("conditional-writes", conditional_writes),
+    );
+}
+
+#[cfg(google_drive_tests)]
+#[test]
+fn missing_path_deletes_agrees_with_google_drive() {
+    assert_agree(
+        "missing path deletes",
+        &missing_path_deletes(&memory(), "/a"),
+        &drive_transcript("missing-path-deletes", missing_path_deletes),
+    );
+}
+
+#[cfg(google_drive_tests)]
+#[test]
+fn absent_delete_over_a_file_agrees_with_google_drive() {
+    assert_agree(
+        "absent delete over a file",
+        &absent_delete_over_a_file(&memory(), "/a"),
+        &drive_transcript("absent-delete-over-a-file", absent_delete_over_a_file),
+    );
+}
+
+#[cfg(google_drive_tests)]
+#[test]
+fn missing_path_tokened_put_agrees_with_google_drive() {
+    assert_agree(
+        "missing path tokened put",
+        &missing_path_tokened_put(&memory(), "/a"),
+        &drive_transcript("missing-path-tokened-put", missing_path_tokened_put),
+    );
+}
+
+#[cfg(google_drive_tests)]
+#[test]
+fn rewritten_tokens_agrees_with_google_drive() {
+    assert_agree(
+        "rewritten tokens",
+        &rewritten_tokens(&memory(), "/a"),
+        &drive_transcript("rewritten-tokens", rewritten_tokens),
+    );
+}
+
+#[cfg(google_drive_tests)]
+#[test]
+fn long_listing_agrees_with_google_drive() {
+    assert_agree(
+        "long listing",
+        &long_listing(&memory(), "/a"),
+        &drive_transcript("long-listing", long_listing),
+    );
+}
+
+#[cfg(google_drive_tests)]
+#[test]
+fn empty_listing_agrees_with_google_drive() {
+    assert_agree(
+        "empty listing",
+        &empty_listing(&memory(), "/a"),
+        &drive_transcript("empty-listing", empty_listing),
+    );
+}
+
+#[cfg(google_drive_tests)]
+#[test]
+fn children_listing_agrees_with_google_drive() {
+    assert_agree(
+        "children listing",
+        &children_listing(&memory(), "/a"),
+        &drive_transcript("children-listing", children_listing),
+    );
+}
+
+#[cfg(google_drive_tests)]
+#[test]
+fn folders_agrees_with_google_drive() {
+    assert_agree(
+        "folders",
+        &folders(&memory(), "/a"),
+        &drive_transcript("folders", folders),
+    );
+}
+
+#[cfg(google_drive_tests)]
+#[test]
+fn file_and_folder_conflict_agrees_with_google_drive() {
+    assert_agree(
+        "file and folder conflict",
+        &file_and_folder_conflict(&memory(), "/a"),
+        &drive_transcript("file-and-folder-conflict", file_and_folder_conflict),
+    );
+}
+
+#[cfg(google_drive_tests)]
+#[test]
+fn copies_agrees_with_google_drive() {
+    assert_agree(
+        "copies",
+        &copies(&memory(), "/a"),
+        &drive_transcript("copies", copies),
+    );
+}
+
+#[cfg(google_drive_tests)]
+#[test]
+fn file_renames_agrees_with_google_drive() {
+    assert_agree(
+        "file renames",
+        &file_renames(&memory(), "/a"),
+        &drive_transcript("file-renames", file_renames),
+    );
+}
+
+#[cfg(google_drive_tests)]
+#[test]
+fn folder_rename_agrees_with_google_drive() {
+    assert_agree(
+        "folder rename",
+        &folder_rename(&memory(), "/a"),
+        &drive_transcript("folder-rename", folder_rename),
+    );
+}
+
+#[cfg(google_drive_tests)]
+#[test]
+fn parent_check_agrees_with_google_drive() {
+    assert_agree(
+        "parent check",
+        &parent_check(&memory(), "/a"),
+        &drive_transcript("parent-check", parent_check),
+    );
+}
+
+#[cfg(google_drive_tests)]
+#[test]
+fn put_with_folders_agrees_with_google_drive() {
+    assert_agree(
+        "put with folders",
+        &put_with_folders_cases(&memory(), "/a"),
+        &drive_transcript("put-with-folders", put_with_folders_cases),
+    );
+}
+
+#[cfg(google_drive_tests)]
+#[test]
+fn get_range_agrees_with_google_drive() {
+    assert_agree(
+        "get range",
+        &get_range_cases(&memory(), "/a"),
+        &drive_transcript("get-range", get_range_cases),
+    );
+}
+
+#[cfg(google_drive_tests)]
+#[test]
+fn refused_paths_agree_with_google_drive() {
+    assert_agree(
+        "refused paths",
+        &refused_paths(&memory()),
+        &refused_paths(&drive()),
+    );
+}
+
+#[cfg(google_drive_tests)]
+#[tokio::test(flavor = "current_thread")]
+async fn dyn_bucket_answers_on_google_drive() {
+    let store = GoogleDriveBucket::new(drive_ready_config());
+    let as_dyn: &dyn Bucket = &store;
+    let prefix = run_prefix("dyn-bucket");
+    let answer = super::dyn_tests::every_method(as_dyn, Path::new(&prefix)).await;
+    drop(store.remove_folder(Path::new(&prefix)).await);
+    answer.unwrap();
+}
+
+#[cfg(google_drive_tests)]
+#[tokio::test(flavor = "current_thread")]
+async fn reachable_on_google_drive_answers_for_the_folder() {
+    let config = drive_ready_config();
+    GoogleDriveBucket::new(config.clone())
+        .reachable()
+        .await
+        .unwrap();
+    let mut missing = config;
+    "os-shim-no-such-folder".clone_into(&mut missing.root_folder_id);
+    let answer = GoogleDriveBucket::new(missing).reachable().await;
+    assert_eq!(answer.unwrap_err().kind(), ErrorKind::NotFound);
+}
+
+/// A Drive bucket whose folder under the run prefix of `name` exists and holds nothing.
+#[cfg(google_drive_tests)]
+async fn drive_empty_folder(name: &str) -> (GoogleDriveBucket, PathBuf) {
+    let bucket = GoogleDriveBucket::new(drive_ready_config());
+    let folder = PathBuf::from(run_prefix(name));
+    drop(bucket.remove_folder(&folder).await);
+    bucket.create_folder(&folder).await.unwrap();
+    (bucket, folder)
+}
+
+/// The first error `writer` gives to `bytes` written and then closed, if any.
+#[cfg(google_drive_tests)]
+async fn first_stream_error(
+    mut writer: Box<dyn futures_io::AsyncWrite + Send + Unpin + '_>,
+    bytes: &[u8],
+) -> Option<StorageError> {
+    if let Err(error) = writer.write_all(bytes).await {
+        return Some(StorageError::from(error));
+    }
+    writer.close().await.err().map(StorageError::from)
+}
+
+#[cfg(google_drive_tests)]
+#[test]
+fn a_20_mib_stream_is_written_and_read_back_on_google_drive() {
+    runtime().block_on(async {
+        let (bucket, folder) = drive_empty_folder("stream-round-trip").await;
+        let path = folder.join("20mib.bin");
+        let mut writer = bucket.write_stream(&path, Condition::Absent).await.unwrap();
+        for index in 0..20_u8 {
+            writer.write_all(&vec![index; 1024 * 1024]).await.unwrap();
+        }
+        writer.close().await.unwrap();
+        assert_eq!(bucket.head(&path).await.unwrap().len, 20 * 1024 * 1024);
+
+        let mut reader = bucket.read_stream(&path).await.unwrap();
+        let bytes = drain(&mut *reader).await;
+        assert_eq!(bytes.len(), 20 * 1024 * 1024);
+        for (index, chunk) in bytes.chunks(1024 * 1024).enumerate() {
+            assert!(
+                chunk.iter().all(|&byte| usize::from(byte) == index),
+                "{index}"
+            );
+        }
+        drop(bucket.remove_folder(&folder).await);
+    });
+}
+
+#[cfg(google_drive_tests)]
+#[test]
+fn a_stream_write_under_absent_on_an_existing_file_is_already_exists_on_google_drive() {
+    runtime().block_on(async {
+        let (bucket, folder) = drive_empty_folder("stream-absent").await;
+        let path = folder.join("taken.bin");
+        bucket.put(&path, b"first", &Condition::None).await.unwrap();
+
+        let small = bucket.write_stream(&path, Condition::Absent).await.unwrap();
+        let refused_small = first_stream_error(small, b"second").await.unwrap();
+        assert_eq!(refused_small.kind(), ErrorKind::AlreadyExists);
+
+        let large = bucket.write_stream(&path, Condition::Absent).await.unwrap();
+        let refused_large = first_stream_error(large, &vec![1_u8; 9 * 1024 * 1024])
+            .await
+            .unwrap();
+        assert_eq!(refused_large.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(bucket.get(&path).await.unwrap().0, b"first");
+        drop(bucket.remove_folder(&folder).await);
+    });
+}
+
+#[cfg(google_drive_tests)]
+#[test]
+fn a_stream_write_under_a_stale_token_is_precondition_failed_on_google_drive() {
+    runtime().block_on(async {
+        let (bucket, folder) = drive_empty_folder("stream-matches").await;
+        let path = folder.join("tagged.bin");
+        let stale = bucket.put(&path, b"first", &Condition::None).await.unwrap();
+        bucket
+            .put(&path, b"second", &Condition::None)
+            .await
+            .unwrap();
+
+        let small = bucket
+            .write_stream(&path, Condition::Matches(stale.clone()))
+            .await
+            .unwrap();
+        let refused_small = first_stream_error(small, b"third").await.unwrap();
+        assert_eq!(refused_small.kind(), ErrorKind::PreconditionFailed);
+
+        let large = bucket
+            .write_stream(&path, Condition::Matches(stale))
+            .await
+            .unwrap();
+        let refused_large = first_stream_error(large, &vec![1_u8; 9 * 1024 * 1024])
+            .await
+            .unwrap();
+        assert_eq!(refused_large.kind(), ErrorKind::PreconditionFailed);
+        assert_eq!(bucket.get(&path).await.unwrap().0, b"second");
+        drop(bucket.remove_folder(&folder).await);
+    });
+}
+
+#[cfg(google_drive_tests)]
+#[test]
+fn a_write_stream_dropped_without_close_stores_nothing_on_google_drive() {
+    runtime().block_on(async {
+        let (bucket, folder) = drive_empty_folder("stream-dropped").await;
+        let small = folder.join("small.bin");
+        let large = folder.join("large.bin");
+        let mut first = bucket.write_stream(&small, Condition::None).await.unwrap();
+        first.write_all(b"lost").await.unwrap();
+        drop(first);
+        let mut second = bucket.write_stream(&large, Condition::None).await.unwrap();
+        second
+            .write_all(&vec![1_u8; 9 * 1024 * 1024])
+            .await
+            .unwrap();
+        second.flush().await.unwrap();
+        drop(second);
+        for path in [small, large] {
+            assert_eq!(
+                bucket.head(&path).await.unwrap_err().kind(),
+                ErrorKind::NotFound
+            );
+        }
+        drop(bucket.remove_folder(&folder).await);
+    });
+}
+
+#[cfg(google_drive_tests)]
+#[test]
+fn a_put_above_one_request_is_stored_on_google_drive() {
+    runtime().block_on(async {
+        let (bucket, folder) = drive_empty_folder("large-put").await;
+        let path = folder.join("six.bin");
+        let first = bucket
+            .put(&path, &vec![1_u8; 6 * 1024 * 1024], &Condition::None)
+            .await
+            .unwrap();
+        let second_bytes = vec![2_u8; 6 * 1024 * 1024];
+        let second = bucket
+            .put(&path, &second_bytes, &Condition::Matches(first.clone()))
+            .await
+            .unwrap();
+        assert_ne!(first, second);
+        let (bytes, token) = bucket.get(&path).await.unwrap();
+        assert!(bytes == second_bytes);
+        assert_eq!(token, second);
+        drop(bucket.remove_folder(&folder).await);
+    });
+}
+
 /// Every object written, copied or renamed has a modification time when read back.
 fn modification_times<B>(bucket: &BlockingBucket<B>, base: &str) -> Vec<String>
 where
@@ -1675,7 +2111,7 @@ where
         .collect()
 }
 
-#[cfg(any(minio_tests, s3_tests))]
+#[cfg(any(google_drive_tests, minio_tests, s3_tests))]
 #[test]
 fn every_object_has_a_modification_time() {
     #[cfg(minio_tests)]
@@ -1698,6 +2134,21 @@ fn every_object_has_a_modification_time() {
         let prefix = run_prefix("modification-times");
         let transcript = modification_times(&bucket, &prefix);
         remove_prefix(&bucket, &prefix);
+        assert_eq!(
+            transcript,
+            [
+                format!("{prefix}/note.md modified true"),
+                format!("{prefix}/empty.md modified true"),
+                format!("{prefix}/moved.md modified true"),
+            ]
+        );
+    }
+    #[cfg(google_drive_tests)]
+    {
+        let bucket = drive();
+        let prefix = run_prefix("modification-times");
+        let transcript = modification_times(&bucket, &prefix);
+        drop(bucket.remove_folder(Path::new(&prefix)));
         assert_eq!(
             transcript,
             [

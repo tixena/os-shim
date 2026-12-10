@@ -167,6 +167,33 @@ test-s3:
     echo "Running S3 tests against AWS..."
     cargo test {{s3_tests}} parity_tests -- --nocapture
 
+# The `gdrive` client's tests against a real Drive compile only under
+# `cfg(google_drive_tests)`, which no other recipe sets.
+google_drive_tests := "--features gdrive --config 'build.rustflags=[\"--cfg\", \"google_drive_tests\"]'"
+
+# Lint, then run, the bucket and system parity tests on the `gdrive` client against the
+# Google Drive folder the environment names, with a service account's key file or with an
+# OAuth client and a refresh token. Works in folders of its own, `os-shim-tests` and
+# `os-shim-system-tests`, removes what it wrote in them, and leaves the two folders empty.
+test-google-drive:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    missing=()
+    [ -n "${OS_SHIM_GOOGLE_DRIVE_ROOT_FOLDER_ID:-}" ] || missing+=("OS_SHIM_GOOGLE_DRIVE_ROOT_FOLDER_ID")
+    if [ -z "${OS_SHIM_GOOGLE_DRIVE_SERVICE_ACCOUNT_KEY_FILE:-}" ]; then
+        for name in OS_SHIM_GOOGLE_DRIVE_CLIENT_ID OS_SHIM_GOOGLE_DRIVE_CLIENT_SECRET OS_SHIM_GOOGLE_DRIVE_REFRESH_TOKEN; do
+            [ -n "${!name:-}" ] || missing+=("$name")
+        done
+    fi
+    if [ "${#missing[@]}" -gt 0 ]; then
+        echo "test-google-drive needs: ${missing[*]} (OS_SHIM_GOOGLE_DRIVE_SERVICE_ACCOUNT_KEY_FILE replaces the client id, the client secret and the refresh token)" >&2
+        exit 1
+    fi
+    echo "Linting Google Drive tests..."
+    cargo clippy --all-targets {{google_drive_tests}} -- -D warnings
+    echo "Running Google Drive tests against Google..."
+    cargo test {{google_drive_tests}} parity_tests -- --nocapture
+
 # Run tests with output
 test-verbose:
     @echo "Running tests (verbose)..."
