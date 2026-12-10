@@ -223,6 +223,22 @@ impl DriveFile {
     }
 }
 
+/// The answer to the creation of an item.
+#[derive(Deserialize)]
+struct Created {
+    /// The new item's id.
+    id: String,
+}
+
+/// The type of an item, as a read of the type alone answers.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Kind {
+    /// The item's MIME type.
+    #[serde(default)]
+    mime_type: String,
+}
+
 /// What a walk of a path reaches.
 enum Found {
     /// The item at the path.
@@ -319,42 +335,7 @@ impl GoogleDriveBucket {
     /// The entries of the folder `parent`, or only those named `name`; of several with one name
     /// the oldest stays.
     async fn children(&self, parent: &str, name: Option<&str>) -> Result<Vec<DriveFile>> {
-        let mut query = format!("'{parent}' in parents and trashed = false");
-        if let Some(wanted) = name {
-            query = format!(
-                "{query} and name = '{}'",
-                wanted.replace('\\', "\\\\").replace('\'', "\\'")
-            );
-        }
-        let url = format!("{}/drive/v3/files", self.api);
-        let mut files = Vec::new();
-        let mut page: Option<String> = None;
-        loop {
-            let answer = self
-                .send(|client| {
-                    let request = client.get(&url).query(&[
-                        ("q", query.as_str()),
-                        ("fields", LIST_FIELDS),
-                        ("pageSize", "1000"),
-                        ("supportsAllDrives", "true"),
-                        ("includeItemsFromAllDrives", "true"),
-                    ]);
-                    match page.as_deref() {
-                        Some(token) => request.query(&[("pageToken", token)]),
-                        None => request,
-                    }
-                })
-                .await?;
-            let listed = answer.json::<FileList>().await.map_err(request_failed)?;
-            files.extend(listed.files);
-            page = listed.next_page_token;
-            if page.is_none() {
-                break;
-            }
-        }
-        if let Some(wanted) = name {
-            files.retain(|file| file.name == wanted);
-        }
+        let mut files = self.listed(parent, name).await?;
         files.retain(|file| file.is_folder() || !file.mime_type.starts_with(GOOGLE_ITEMS));
         files.retain(|file| !file.name.contains('/') && file.name != "." && file.name != "..");
         files.sort_by(|left, right| {
@@ -366,6 +347,70 @@ impl GoogleDriveBucket {
         });
         files.dedup_by(|later, first| later.name == first.name);
         Ok(files)
+    }
+
+    /// Copy the file at `from` to `to`, and answer its size.
+    async fn copy_now(&self, from: &Path, to: &Path) -> Result<u64> {
+        let (_, from_names) = split(from)?;
+        let (_, to_names) = split(to)?;
+        let source = match self.resolve(&from_names).await? {
+            Found::FileAbove => return Err(StorageError::from_kind(ErrorKind::NotADirectory)),
+            Found::Entry(found) if found.is_folder() => {
+                return Err(StorageError::from_kind(ErrorKind::InvalidInput));
+            }
+            Found::Entry(found) => found,
+            Found::Missing => return Err(StorageError::from_kind(ErrorKind::NotFound)),
+        };
+        let Some((name, parent_names)) = to_names.split_last() else {
+            return Err(StorageError::from_kind(ErrorKind::IsADirectory));
+        };
+        let parent = self.parent_folder(parent_names).await?;
+        let existing = self.entry_named(&parent.id, name).await?;
+        if existing.as_ref().is_some_and(DriveFile::is_folder) {
+            return Err(StorageError::from_kind(ErrorKind::IsADirectory));
+        }
+        if existing.as_ref().is_some_and(|found| found.id == source.id) {
+            return Ok(size_of(&source));
+        }
+        let url = format!("{}/drive/v3/files/{}/copy", self.api, source.id);
+        let described = json!({"name": name, "parents": [parent.id]}).to_string();
+        self.send(|client| {
+            client
+                .post(&url)
+                .query(&[("supportsAllDrives", "true"), ("fields", "id")])
+                .header("Content-Type", "application/json")
+                .body(described.clone())
+        })
+        .await?;
+        if let Some(replaced) = existing {
+            self.delete_id(&replaced.id).await?;
+        }
+        Ok(size_of(&source))
+    }
+
+    /// Make the folder at `path` and every folder above it that is missing.
+    async fn create_folder_now(&self, path: &Path) -> Result<()> {
+        let (_, names) = split(path)?;
+        let mut current = self.config.root_folder_id.clone();
+        let mut fresh = false;
+        for (index, name) in names.iter().enumerate() {
+            if !fresh {
+                match self.entry_named(&current, name).await? {
+                    Some(found) if found.is_folder() => {
+                        current = found.id;
+                        continue;
+                    }
+                    Some(_) if index.saturating_add(1) == names.len() => {
+                        return Err(StorageError::from_kind(ErrorKind::AlreadyExists));
+                    }
+                    Some(_) => return Err(StorageError::from_kind(ErrorKind::NotADirectory)),
+                    None => {}
+                }
+            }
+            current = self.make_folder(&current, name).await?;
+            fresh = true;
+        }
+        Ok(())
     }
 
     /// The token to send, fetching one when none is held.
@@ -381,6 +426,14 @@ impl GoogleDriveBucket {
         }
     }
 
+    /// Remove the item `id` for good.
+    async fn delete_id(&self, id: &str) -> Result<()> {
+        let url = format!("{}/drive/v3/files/{id}", self.api);
+        self.send(|client| client.delete(&url).query(&[("supportsAllDrives", "true")]))
+            .await?;
+        Ok(())
+    }
+
     /// Remove the file at `path` when `condition` holds.
     async fn delete_now(&self, path: &Path, condition: &Condition) -> Result<()> {
         let (_, names) = split(path)?;
@@ -394,10 +447,12 @@ impl GoogleDriveBucket {
         }
         check(condition, found.as_ref())?;
         let Some(file) = found else { return Ok(()) };
-        let url = format!("{}/drive/v3/files/{}", self.api, file.id);
-        self.send(|client| client.delete(&url).query(&[("supportsAllDrives", "true")]))
-            .await?;
-        Ok(())
+        self.delete_id(&file.id).await
+    }
+
+    /// The entry of the folder `parent` that the bucket shows under `name`.
+    async fn entry_named(&self, parent: &str, name: &str) -> Result<Option<DriveFile>> {
+        Ok(self.children(parent, Some(name)).await?.into_iter().next())
     }
 
     /// The item at `names`, or the error a path with nothing there answers.
@@ -575,6 +630,63 @@ impl GoogleDriveBucket {
         Ok(entries)
     }
 
+    /// Every entry of the folder `parent`, or only those named `name`, with nothing dropped.
+    async fn listed(&self, parent: &str, name: Option<&str>) -> Result<Vec<DriveFile>> {
+        let mut query = format!("'{parent}' in parents and trashed = false");
+        if let Some(wanted) = name {
+            query = format!(
+                "{query} and name = '{}'",
+                wanted.replace('\\', "\\\\").replace('\'', "\\'")
+            );
+        }
+        let url = format!("{}/drive/v3/files", self.api);
+        let mut files = Vec::new();
+        let mut page: Option<String> = None;
+        loop {
+            let answer = self
+                .send(|client| {
+                    let request = client.get(&url).query(&[
+                        ("q", query.as_str()),
+                        ("fields", LIST_FIELDS),
+                        ("pageSize", "1000"),
+                        ("supportsAllDrives", "true"),
+                        ("includeItemsFromAllDrives", "true"),
+                    ]);
+                    match page.as_deref() {
+                        Some(token) => request.query(&[("pageToken", token)]),
+                        None => request,
+                    }
+                })
+                .await?;
+            let listed = answer.json::<FileList>().await.map_err(request_failed)?;
+            files.extend(listed.files);
+            page = listed.next_page_token;
+            if page.is_none() {
+                break;
+            }
+        }
+        if let Some(wanted) = name {
+            files.retain(|file| file.name == wanted);
+        }
+        Ok(files)
+    }
+
+    /// Make a folder named `name` in the folder `parent`, and answer its id.
+    async fn make_folder(&self, parent: &str, name: &str) -> Result<String> {
+        let url = format!("{}/drive/v3/files", self.api);
+        let described = json!({"name": name, "mimeType": FOLDER, "parents": [parent]}).to_string();
+        let answer = self
+            .send(|client| {
+                client
+                    .post(&url)
+                    .query(&[("supportsAllDrives", "true"), ("fields", "id")])
+                    .header("Content-Type", "application/json")
+                    .body(described.clone())
+            })
+            .await?;
+        Ok(answer.json::<Created>().await.map_err(request_failed)?.id)
+    }
+
     /// A bucket over `config.root_folder_id`. It sends nothing: a credential that is malformed
     /// or refused fails the first call.
     #[inline]
@@ -586,6 +698,17 @@ impl GoogleDriveBucket {
             TOKEN_AUDIENCE.to_owned(),
             Arc::new(|duration| Box::pin(sleep(duration))),
         )
+    }
+
+    /// The folder at `names`, or the error a path that is no folder answers.
+    async fn parent_folder(&self, names: &[String]) -> Result<DriveFile> {
+        match self.resolve(names).await? {
+            Found::Entry(folder) if folder.is_folder() => Ok(folder),
+            Found::Entry(_) | Found::FileAbove => {
+                Err(StorageError::from_kind(ErrorKind::NotADirectory))
+            }
+            Found::Missing => Err(StorageError::from_kind(ErrorKind::NotFound)),
+        }
     }
 
     /// Write `bytes` at `path` when `condition` holds.
@@ -628,6 +751,112 @@ impl GoogleDriveBucket {
         token_of(&stored)
     }
 
+    /// Whether the root folder can be read.
+    async fn reachable_now(&self) -> Result<()> {
+        let url = format!("{}/drive/v3/files/{}", self.api, self.config.root_folder_id);
+        let answer = self
+            .send(|client| {
+                client
+                    .get(&url)
+                    .query(&[("fields", "mimeType"), ("supportsAllDrives", "true")])
+            })
+            .await?;
+        let kind = answer.json::<Kind>().await.map_err(request_failed)?;
+        if kind.mime_type == FOLDER {
+            Ok(())
+        } else {
+            Err(StorageError::from_kind(ErrorKind::NotADirectory))
+        }
+    }
+
+    /// Remove the folder at `path` with everything below it; for `/`, everything below it.
+    async fn remove_folder_now(&self, path: &Path) -> Result<()> {
+        let (_, names) = split(path)?;
+        let folder = match self.resolve(&names).await? {
+            Found::Entry(found) if found.is_folder() => found,
+            Found::Entry(_) | Found::FileAbove => {
+                return Err(StorageError::from_kind(ErrorKind::NotADirectory));
+            }
+            Found::Missing => return Err(StorageError::from_kind(ErrorKind::NotFound)),
+        };
+        if names.is_empty() {
+            for entry in self.listed(&folder.id, None).await? {
+                self.delete_id(&entry.id).await?;
+            }
+            return Ok(());
+        }
+        self.delete_id(&folder.id).await
+    }
+
+    /// Move the file or folder at `from` to `to`.
+    async fn rename_now(&self, from: &Path, to: &Path) -> Result<()> {
+        let (from_lexical, from_names) = split(from)?;
+        let (to_lexical, to_names) = split(to)?;
+        if from_names.is_empty() {
+            return Err(StorageError::from_kind(ErrorKind::InvalidInput));
+        }
+        let (located, source_parent) = self.resolve_located(&from_names).await?;
+        let source = match located {
+            Found::Entry(entry) => entry,
+            Found::FileAbove => return Err(StorageError::from_kind(ErrorKind::NotADirectory)),
+            Found::Missing => return Err(StorageError::from_kind(ErrorKind::NotFound)),
+        };
+        if from_lexical == to_lexical {
+            return Ok(());
+        }
+        let Some((name, parent_names)) = to_names.split_last() else {
+            return Err(StorageError::from_kind(if source.is_folder() {
+                ErrorKind::NotFound
+            } else {
+                ErrorKind::IsADirectory
+            }));
+        };
+        let parent = self.parent_folder(parent_names).await?;
+        let existing = self.entry_named(&parent.id, name).await?;
+        match existing.as_ref() {
+            Some(found) if !source.is_folder() && found.is_folder() => {
+                return Err(StorageError::from_kind(ErrorKind::IsADirectory));
+            }
+            Some(found) if source.is_folder() && !found.is_folder() => {
+                return Err(StorageError::from_kind(ErrorKind::NotADirectory));
+            }
+            _ => {}
+        }
+        if source.is_folder() {
+            if to_lexical.starts_with(&from_lexical) {
+                return Err(StorageError::from_kind(ErrorKind::InvalidInput));
+            }
+            if let Some(found) = existing.as_ref()
+                && !self.listed(&found.id, None).await?.is_empty()
+            {
+                return Err(StorageError::from_kind(ErrorKind::AlreadyExists));
+            }
+        }
+        let url = format!("{}/drive/v3/files/{}", self.api, source.id);
+        let moved = parent.id != source_parent;
+        let described = json!({"name": name}).to_string();
+        self.send(|client| {
+            let request = client
+                .patch(&url)
+                .query(&[("supportsAllDrives", "true"), ("fields", "id")])
+                .header("Content-Type", "application/json")
+                .body(described.clone());
+            if moved {
+                request.query(&[
+                    ("addParents", parent.id.as_str()),
+                    ("removeParents", source_parent.as_str()),
+                ])
+            } else {
+                request
+            }
+        })
+        .await?;
+        if let Some(replaced) = existing {
+            self.delete_id(&replaced.id).await?;
+        }
+        Ok(())
+    }
+
     /// Run `attempt` until it succeeds, fails with something other than `Unavailable`, or has run
     /// `max_attempts` times, waiting before each repeat.
     async fn repeated<T, Fut>(&self, attempt: impl Fn() -> Fut + Send + Sync) -> Result<T>
@@ -649,22 +878,24 @@ impl GoogleDriveBucket {
 
     /// Walk `names` from the root folder, one listing per level.
     async fn resolve(&self, names: &[String]) -> Result<Found> {
-        let mut current = DriveFile::root(self.config.root_folder_id.clone());
+        Ok(self.resolve_located(names).await?.0)
+    }
+
+    /// Walk `names` like `resolve`, and give with it the id of the folder the item was found in.
+    async fn resolve_located(&self, names: &[String]) -> Result<(Found, String)> {
+        let mut parent = self.config.root_folder_id.clone();
+        let mut current = DriveFile::root(parent.clone());
         for name in names {
             if !current.is_folder() {
-                return Ok(Found::FileAbove);
+                return Ok((Found::FileAbove, parent));
             }
-            let Some(next) = self
-                .children(&current.id, Some(name))
-                .await?
-                .into_iter()
-                .next()
-            else {
-                return Ok(Found::Missing);
+            let Some(next) = self.entry_named(&current.id, name).await? else {
+                return Ok((Found::Missing, parent));
             };
+            parent = current.id;
             current = next;
         }
-        Ok(Found::Entry(current))
+        Ok((Found::Entry(current), parent))
     }
 
     /// Send the request `build` makes, with a token, and turn a failure into its error; a repeat
@@ -801,6 +1032,20 @@ impl GoogleDriveBucket {
 
 impl Bucket for GoogleDriveBucket {
     #[inline]
+    fn copy<'call>(
+        &'call self,
+        from: &'call Path,
+        to: &'call Path,
+    ) -> BoxFuture<'call, Result<u64>> {
+        Box::pin(self.copy_now(from, to))
+    }
+
+    #[inline]
+    fn create_folder<'call>(&'call self, path: &'call Path) -> BoxFuture<'call, Result<()>> {
+        Box::pin(self.create_folder_now(path))
+    }
+
+    #[inline]
     fn delete<'call>(
         &'call self,
         path: &'call Path,
@@ -857,6 +1102,25 @@ impl Bucket for GoogleDriveBucket {
         condition: &'call Condition,
     ) -> BoxFuture<'call, Result<RevisionToken>> {
         Box::pin(self.put_now(path, bytes, condition))
+    }
+
+    #[inline]
+    fn reachable(&self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(self.reachable_now())
+    }
+
+    #[inline]
+    fn remove_folder<'call>(&'call self, path: &'call Path) -> BoxFuture<'call, Result<()>> {
+        Box::pin(self.remove_folder_now(path))
+    }
+
+    #[inline]
+    fn rename<'call>(
+        &'call self,
+        from: &'call Path,
+        to: &'call Path,
+    ) -> BoxFuture<'call, Result<()>> {
+        Box::pin(self.rename_now(from, to))
     }
 }
 

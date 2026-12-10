@@ -1819,3 +1819,612 @@ async fn a_token_endpoint_answering_503_every_time_gets_max_attempts_requests() 
     assert_eq!(fixture.targets(), ["POST /token"; 3]);
     assert_eq!(waited_seconds(&fixture), [1, 2]);
 }
+
+/// The answer to a request that creates or moves an item.
+fn made(id: &str) -> Vec<u8> {
+    ok(&json!({"id": id}))
+}
+
+/// The answer to a delete.
+fn removed() -> Vec<u8> {
+    reply("204 No Content", &[], b"")
+}
+
+/// A Google Docs document as a listing shows it.
+fn document(id: &str, name: &str) -> Value {
+    json!({
+        "id": id,
+        "name": name,
+        "mimeType": "application/vnd.google-apps.document",
+        "createdTime": "2026-12-10T15:38:56.640Z",
+        "modifiedTime": "2026-12-10T15:38:56.640Z",
+    })
+}
+
+/// The body of `seen` as JSON.
+fn body_of(seen: &Seen) -> Value {
+    serde_json::from_slice(&seen.body).unwrap()
+}
+
+/// The requests after the token request and the listings.
+fn changes(fixture: &Fixture) -> Vec<Seen> {
+    fixture
+        .requests()
+        .into_iter()
+        .filter(|seen| seen.method != "GET" && seen.path != "/token")
+        .collect()
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn create_folder_lists_each_name_then_creates_each_missing_level() {
+    let fixture = start(vec![
+        listing(&[folder("a-id", "a")]),
+        listing(&[]),
+        made("b-id"),
+        made("c-id"),
+    ]);
+    fixture
+        .bucket
+        .create_folder(Path::new("/a/b/c"))
+        .await
+        .unwrap();
+    let seen = fixture.requests();
+    assert_eq!(seen.len(), 5);
+    assert_listing(nth(&seen, 1), &by_name(ROOT, "a"));
+    assert_listing(nth(&seen, 2), &by_name("a-id", "b"));
+    let first = nth(&seen, 3);
+    assert_eq!(first.target(), "POST /drive/v3/files");
+    assert_eq!(first.param("supportsAllDrives"), Some("true"));
+    assert_eq!(first.authorization.as_deref(), Some("Bearer tok-1"));
+    assert_eq!(
+        body_of(first),
+        json!({
+            "name": "b",
+            "mimeType": "application/vnd.google-apps.folder",
+            "parents": ["a-id"],
+        })
+    );
+    let second = nth(&seen, 4);
+    assert_eq!(second.target(), "POST /drive/v3/files");
+    assert_eq!(
+        body_of(second),
+        json!({
+            "name": "c",
+            "mimeType": "application/vnd.google-apps.folder",
+            "parents": ["b-id"],
+        })
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn create_folder_of_an_existing_folder_or_the_root_sends_no_create() {
+    let fixture = start(vec![
+        listing(&[folder("a-id", "a")]),
+        listing(&[folder("b-id", "b")]),
+    ]);
+    fixture
+        .bucket
+        .create_folder(Path::new("/a/b"))
+        .await
+        .unwrap();
+    assert_eq!(fixture.requests().len(), 3);
+    assert!(changes(&fixture).is_empty());
+    let at_root = start(vec![]);
+    at_root.bucket.create_folder(Path::new("/")).await.unwrap();
+    assert!(at_root.requests().is_empty());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn create_folder_over_a_file_is_refused_with_no_create() {
+    let fixture = start(vec![listing(&[file("f-id", "a", 1, "rev-1")])]);
+    let error = failed(fixture.bucket.create_folder(Path::new("/a")).await);
+    assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+    assert!(changes(&fixture).is_empty());
+    let below = start(vec![listing(&[file("f-id", "a", 1, "rev-1")])]);
+    let refused = failed(below.bucket.create_folder(Path::new("/a/b")).await);
+    assert_eq!(refused.kind(), ErrorKind::NotADirectory);
+    assert!(changes(&below).is_empty());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn create_folder_of_a_name_a_document_holds_creates_the_folder() {
+    let fixture = start(vec![listing(&[document("d-id", "a")]), made("a-id")]);
+    fixture.bucket.create_folder(Path::new("/a")).await.unwrap();
+    assert_eq!(changes(&fixture).len(), 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn remove_folder_sends_one_delete_and_no_listing_of_what_it_holds() {
+    let fixture = start(vec![listing(&[folder("d-id", "d")]), removed()]);
+    fixture.bucket.remove_folder(Path::new("/d")).await.unwrap();
+    let seen = fixture.requests();
+    assert_eq!(seen.len(), 3);
+    assert_listing(nth(&seen, 1), &by_name(ROOT, "d"));
+    let removal = nth(&seen, 2);
+    assert_eq!(removal.target(), "DELETE /drive/v3/files/d-id");
+    assert_eq!(removal.param("supportsAllDrives"), Some("true"));
+    assert_eq!(removal.authorization.as_deref(), Some("Bearer tok-1"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn remove_folder_answers_the_wrong_kinds_with_no_delete() {
+    let cases = [
+        ("/d", vec![listing(&[])], ErrorKind::NotFound),
+        (
+            "/f",
+            vec![listing(&[file("f-id", "f", 1, "rev-1")])],
+            ErrorKind::NotADirectory,
+        ),
+        (
+            "/f/x",
+            vec![listing(&[file("f-id", "f", 1, "rev-1")])],
+            ErrorKind::NotADirectory,
+        ),
+    ];
+    for (path, answers, kind) in cases {
+        let fixture = start(answers);
+        let error = failed(fixture.bucket.remove_folder(Path::new(path)).await);
+        assert_eq!(error.kind(), kind, "{path}");
+        assert!(changes(&fixture).is_empty(), "{path}");
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn remove_folder_of_the_root_deletes_every_entry_and_not_the_root() {
+    let fixture = start(vec![
+        listing(&[
+            file("a-id", "a.txt", 1, "rev-1"),
+            document("d-id", "doc"),
+            file("x-id", "x/y.txt", 1, "rev-2"),
+        ]),
+        removed(),
+        removed(),
+        removed(),
+    ]);
+    fixture.bucket.remove_folder(Path::new("/")).await.unwrap();
+    let seen = fixture.requests();
+    assert_eq!(seen.len(), 5);
+    assert_eq!(
+        nth(&seen, 1).param("q"),
+        Some("'root-1' in parents and trashed = false")
+    );
+    let targets = fixture.targets();
+    assert_eq!(
+        targets.iter().skip(2).collect::<Vec<_>>(),
+        [
+            "DELETE /drive/v3/files/a-id",
+            "DELETE /drive/v3/files/d-id",
+            "DELETE /drive/v3/files/x-id",
+        ]
+    );
+    let empty = start(vec![listing(&[])]);
+    empty.bucket.remove_folder(Path::new("/")).await.unwrap();
+    assert_eq!(empty.requests().len(), 2);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn rename_of_a_file_to_another_folder_is_one_patch_with_both_parents() {
+    let fixture = start(vec![
+        listing(&[folder("p-id", "p")]),
+        listing(&[file("f-id", "a.txt", 1, "rev-1")]),
+        listing(&[folder("q-id", "q")]),
+        listing(&[]),
+        made("f-id"),
+    ]);
+    fixture
+        .bucket
+        .rename(Path::new("/p/a.txt"), Path::new("/q/b.txt"))
+        .await
+        .unwrap();
+    let seen = fixture.requests();
+    assert_eq!(seen.len(), 6);
+    let patch = nth(&seen, 5);
+    assert_eq!(patch.target(), "PATCH /drive/v3/files/f-id");
+    assert_eq!(patch.param("addParents"), Some("q-id"));
+    assert_eq!(patch.param("removeParents"), Some("p-id"));
+    assert_eq!(patch.param("supportsAllDrives"), Some("true"));
+    assert_eq!(patch.authorization.as_deref(), Some("Bearer tok-1"));
+    assert_eq!(body_of(patch), json!({"name": "b.txt"}));
+    assert_eq!(changes(&fixture).len(), 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn rename_inside_one_folder_leaves_the_parent_parameters_out() {
+    let fixture = start(vec![
+        listing(&[file("f-id", "a.txt", 1, "rev-1")]),
+        listing(&[]),
+        made("f-id"),
+    ]);
+    fixture
+        .bucket
+        .rename(Path::new("/a.txt"), Path::new("/b.txt"))
+        .await
+        .unwrap();
+    let patch = fixture.requests().pop().unwrap();
+    assert_eq!(patch.target(), "PATCH /drive/v3/files/f-id");
+    assert_eq!(patch.param("addParents"), None);
+    assert_eq!(patch.param("removeParents"), None);
+    assert_eq!(body_of(&patch), json!({"name": "b.txt"}));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn rename_of_a_file_over_a_file_patches_then_deletes_the_old_destination() {
+    let fixture = start(vec![
+        listing(&[file("f-id", "a.txt", 1, "rev-1")]),
+        listing(&[file("old-id", "b.txt", 2, "rev-2")]),
+        made("f-id"),
+        removed(),
+    ]);
+    fixture
+        .bucket
+        .rename(Path::new("/a.txt"), Path::new("/b.txt"))
+        .await
+        .unwrap();
+    let sent: Vec<String> = changes(&fixture).iter().map(Seen::target).collect();
+    assert_eq!(
+        sent,
+        [
+            "PATCH /drive/v3/files/f-id",
+            "DELETE /drive/v3/files/old-id"
+        ]
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn rename_of_a_folder_is_one_patch_and_no_request_for_what_it_holds() {
+    let fixture = start(vec![
+        listing(&[folder("t-id", "t")]),
+        listing(&[]),
+        made("t-id"),
+    ]);
+    fixture
+        .bucket
+        .rename(Path::new("/t"), Path::new("/u"))
+        .await
+        .unwrap();
+    let seen = fixture.requests();
+    assert_eq!(seen.len(), 4);
+    assert_eq!(nth(&seen, 3).target(), "PATCH /drive/v3/files/t-id");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn rename_of_a_folder_over_an_empty_folder_patches_then_deletes_it() {
+    let fixture = start(vec![
+        listing(&[folder("t-id", "t")]),
+        listing(&[folder("u-id", "u")]),
+        listing(&[]),
+        made("t-id"),
+        removed(),
+    ]);
+    fixture
+        .bucket
+        .rename(Path::new("/t"), Path::new("/u"))
+        .await
+        .unwrap();
+    let sent: Vec<String> = changes(&fixture).iter().map(Seen::target).collect();
+    assert_eq!(
+        sent,
+        ["PATCH /drive/v3/files/t-id", "DELETE /drive/v3/files/u-id"]
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn rename_refusals_have_their_kind_and_send_no_patch() {
+    let stored = || listing(&[file("f-id", "f", 1, "rev-1")]);
+    let cases: Vec<(&str, &str, Vec<Vec<u8>>, ErrorKind)> = vec![
+        ("/a", "/b", vec![listing(&[])], ErrorKind::NotFound),
+        ("/f/x", "/b", vec![stored()], ErrorKind::NotADirectory),
+        (
+            "/f",
+            "/d",
+            vec![stored(), listing(&[folder("d-id", "d")])],
+            ErrorKind::IsADirectory,
+        ),
+        (
+            "/d",
+            "/f",
+            vec![listing(&[folder("d-id", "d")]), stored()],
+            ErrorKind::NotADirectory,
+        ),
+        (
+            "/f",
+            "/g/x",
+            vec![stored(), listing(&[file("g-id", "g", 1, "rev-2")])],
+            ErrorKind::NotADirectory,
+        ),
+        (
+            "/f",
+            "/g/x",
+            vec![stored(), listing(&[])],
+            ErrorKind::NotFound,
+        ),
+        (
+            "/t",
+            "/t/inside",
+            vec![
+                listing(&[folder("t-id", "t")]),
+                listing(&[folder("t-id", "t")]),
+                listing(&[]),
+            ],
+            ErrorKind::InvalidInput,
+        ),
+        ("/", "/b", vec![], ErrorKind::InvalidInput),
+        (
+            "/t",
+            "/u",
+            vec![
+                listing(&[folder("t-id", "t")]),
+                listing(&[folder("u-id", "u")]),
+                listing(&[file("e-id", "e", 1, "rev-3")]),
+            ],
+            ErrorKind::AlreadyExists,
+        ),
+        (
+            "/t",
+            "/u",
+            vec![
+                listing(&[folder("t-id", "t")]),
+                listing(&[folder("u-id", "u")]),
+                listing(&[document("d-id", "doc")]),
+            ],
+            ErrorKind::AlreadyExists,
+        ),
+        ("/f", "/", vec![stored()], ErrorKind::IsADirectory),
+        (
+            "/t",
+            "/",
+            vec![listing(&[folder("t-id", "t")])],
+            ErrorKind::NotFound,
+        ),
+    ];
+    for (from, to, answers, kind) in cases {
+        let fixture = start(answers);
+        let error = failed(fixture.bucket.rename(Path::new(from), Path::new(to)).await);
+        assert_eq!(error.kind(), kind, "{from} to {to}");
+        assert!(changes(&fixture).is_empty(), "{from} to {to}");
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn rename_with_equal_paths_is_ok_after_the_walk_of_the_source() {
+    let fixture = start(vec![listing(&[file("f-id", "a.txt", 1, "rev-1")])]);
+    fixture
+        .bucket
+        .rename(Path::new("/a.txt"), Path::new("/./a.txt"))
+        .await
+        .unwrap();
+    assert_eq!(fixture.requests().len(), 2);
+    assert!(changes(&fixture).is_empty());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn copy_is_one_post_to_the_copy_endpoint_and_answers_the_size() {
+    let fixture = start(vec![
+        listing(&[file("f-id", "a.txt", 8, "rev-1")]),
+        listing(&[]),
+        made("c-id"),
+    ]);
+    let size = fixture
+        .bucket
+        .copy(Path::new("/a.txt"), Path::new("/c.txt"))
+        .await
+        .unwrap();
+    assert_eq!(size, 8);
+    let seen = fixture.requests();
+    assert_eq!(seen.len(), 4);
+    let post = nth(&seen, 3);
+    assert_eq!(post.target(), "POST /drive/v3/files/f-id/copy");
+    assert_eq!(post.param("supportsAllDrives"), Some("true"));
+    assert_eq!(post.authorization.as_deref(), Some("Bearer tok-1"));
+    assert_eq!(body_of(post), json!({"name": "c.txt", "parents": [ROOT]}));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn copy_over_a_file_posts_then_deletes_the_old_one() {
+    let fixture = start(vec![
+        listing(&[file("f-id", "a.txt", 8, "rev-1")]),
+        listing(&[file("old-id", "c.txt", 2, "rev-2")]),
+        made("c-id"),
+        removed(),
+    ]);
+    fixture
+        .bucket
+        .copy(Path::new("/a.txt"), Path::new("/c.txt"))
+        .await
+        .unwrap();
+    let sent: Vec<String> = changes(&fixture).iter().map(Seen::target).collect();
+    assert_eq!(
+        sent,
+        [
+            "POST /drive/v3/files/f-id/copy",
+            "DELETE /drive/v3/files/old-id"
+        ]
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn copy_refusals_have_their_kind_and_send_no_post() {
+    let stored = || listing(&[file("f-id", "f", 1, "rev-1")]);
+    let cases: Vec<(&str, &str, Vec<Vec<u8>>, ErrorKind)> = vec![
+        ("/a", "/b", vec![listing(&[])], ErrorKind::NotFound),
+        (
+            "/d",
+            "/b",
+            vec![listing(&[folder("d-id", "d")])],
+            ErrorKind::InvalidInput,
+        ),
+        ("/", "/b", vec![], ErrorKind::InvalidInput),
+        ("/f/x", "/b", vec![stored()], ErrorKind::NotADirectory),
+        (
+            "/f",
+            "/p/x",
+            vec![stored(), listing(&[])],
+            ErrorKind::NotFound,
+        ),
+        (
+            "/f",
+            "/d",
+            vec![stored(), listing(&[folder("d-id", "d")])],
+            ErrorKind::IsADirectory,
+        ),
+        ("/f", "/", vec![stored()], ErrorKind::IsADirectory),
+        (
+            "/f",
+            "/g/x",
+            vec![stored(), listing(&[file("g-id", "g", 1, "rev-2")])],
+            ErrorKind::NotADirectory,
+        ),
+    ];
+    for (from, to, answers, kind) in cases {
+        let fixture = start(answers);
+        let error = failed(fixture.bucket.copy(Path::new(from), Path::new(to)).await);
+        assert_eq!(error.kind(), kind, "{from} to {to}");
+        assert!(changes(&fixture).is_empty(), "{from} to {to}");
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn copy_of_a_file_onto_itself_answers_its_size_and_sends_no_post() {
+    let stored = file("f-id", "a.txt", 5, "rev-1");
+    let fixture = start(vec![listing(slice::from_ref(&stored)), listing(&[stored])]);
+    let size = fixture
+        .bucket
+        .copy(Path::new("/a.txt"), Path::new("/a.txt"))
+        .await
+        .unwrap();
+    assert_eq!(size, 5);
+    assert!(changes(&fixture).is_empty());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn reachable_reads_the_root_folder_once() {
+    let fixture = start(vec![ok(
+        &json!({"mimeType": "application/vnd.google-apps.folder"}),
+    )]);
+    fixture.bucket.reachable().await.unwrap();
+    let seen = fixture.requests();
+    assert_eq!(seen.len(), 2);
+    let read = nth(&seen, 1);
+    assert_eq!(read.target(), "GET /drive/v3/files/root-1");
+    assert_eq!(read.param("fields"), Some("mimeType"));
+    assert_eq!(read.param("supportsAllDrives"), Some("true"));
+    assert_eq!(read.authorization.as_deref(), Some("Bearer tok-1"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn reachable_answers_each_outcome_with_its_kind() {
+    let cases = [
+        (
+            ok(&json!({"mimeType": "application/pdf"})),
+            ErrorKind::NotADirectory,
+        ),
+        (failure("404 Not Found", "{}"), ErrorKind::NotFound),
+        (
+            failure(
+                "403 Forbidden",
+                r#"{"error":{"errors":[{"reason":"insufficientFilePermissions"}],"message":"no"}}"#,
+            ),
+            ErrorKind::PermissionDenied,
+        ),
+    ];
+    for (answer, kind) in cases {
+        let fixture = start(vec![answer]);
+        let error = failed(fixture.bucket.reachable().await);
+        assert_eq!(error.kind(), kind);
+    }
+    let dead = {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://{}", listener.local_addr().unwrap())
+    };
+    let (address, _log) = serve(vec![token_answer()]);
+    let config = GoogleDriveConfig::new(ROOT.to_owned(), refresh_credential());
+    let (wait, _waited) = recording_wait();
+    let bucket = GoogleDriveBucket::at(config, dead, format!("{address}/token"), wait);
+    assert_eq!(
+        failed(bucket.reachable().await).kind(),
+        ErrorKind::Unavailable
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_patch_answered_503_then_200_is_sent_twice() {
+    let fixture = start_attempts(
+        2,
+        vec![
+            listing(&[file("f-id", "a.txt", 1, "rev-1")]),
+            listing(&[]),
+            failure("503 Service Unavailable", "{}"),
+            made("f-id"),
+        ],
+    );
+    fixture
+        .bucket
+        .rename(Path::new("/a.txt"), Path::new("/b.txt"))
+        .await
+        .unwrap();
+    let patches = fixture
+        .requests()
+        .iter()
+        .filter(|seen| seen.method == "PATCH")
+        .count();
+    assert_eq!(patches, 2);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn no_request_of_these_calls_sets_trashed_and_each_carries_the_shared_drive_flag() {
+    let fixture = start(vec![
+        listing(&[folder("p-id", "p")]),
+        listing(&[file("f-id", "a.txt", 1, "rev-1")]),
+        listing(&[]),
+        made("f-id"),
+        listing(&[file("x-id", "x.txt", 1, "rev-9")]),
+        removed(),
+        ok(&json!({"mimeType": "application/vnd.google-apps.folder"})),
+    ]);
+    fixture
+        .bucket
+        .rename(Path::new("/p/a.txt"), Path::new("/b.txt"))
+        .await
+        .unwrap();
+    fixture.bucket.remove_folder(Path::new("/")).await.unwrap();
+    fixture.bucket.reachable().await.unwrap();
+    for seen in fixture
+        .requests()
+        .iter()
+        .filter(|seen| seen.path != "/token")
+    {
+        assert_eq!(
+            seen.param("supportsAllDrives"),
+            Some("true"),
+            "{}",
+            seen.target()
+        );
+        assert_eq!(seen.authorization.as_deref(), Some("Bearer tok-1"));
+        assert!(!seen.body.windows(7).any(|window| window == b"trashed"));
+        assert!(seen.query.iter().all(|pair| pair.0 != "trashed"));
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn append_still_reads_then_writes_the_file_whole() {
+    let fixture = start(vec![
+        listing(&[file("f-id", "a.txt", 3, "rev-1")]),
+        reply("200 OK", &[], b"abc"),
+        listing(&[file("f-id", "a.txt", 3, "rev-1")]),
+        ok(&file("f-id", "a.txt", 5, "rev-2")),
+    ]);
+    fixture
+        .bucket
+        .append(Path::new("/a.txt"), b"de")
+        .await
+        .unwrap();
+    let targets = fixture.targets();
+    assert!(
+        targets.contains(&"GET /drive/v3/files/f-id".to_owned()),
+        "{targets:?}"
+    );
+    assert!(
+        targets.contains(&"PATCH /upload/drive/v3/files/f-id".to_owned()),
+        "{targets:?}"
+    );
+}
